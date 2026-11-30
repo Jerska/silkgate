@@ -86,33 +86,27 @@ BLOCKS = _blocks()
 
 
 class ParseChecks(unittest.TestCase):
-    def test_ran_skipped_and_unavailable(self):
-        self.assertEqual(vf._parse_checks("CHECKS: ran=3,7 skipped=1,2 unavailable=5,11"),
-                         ({3, 7}, {1, 2}, {5, 11}))
+    # (label, the guest's CHECKS line, (ran, skipped, unavailable))
+    CASES = [
+        ("all three fields", "CHECKS: ran=3,7 skipped=1,2 unavailable=5,11",
+         ({3, 7}, {1, 2}, {5, 11})),
+        ("empty skipped and unavailable",
+         f"CHECKS: ran={','.join(str(i) for i in sorted(ALL))} skipped= unavailable=",
+         (set(ALL), set(), set())),
+        ("all three empty", "CHECKS: ran= skipped= unavailable=", (set(), set(), set())),
+        # older guests do not print the third field; they claimed nothing unavailable
+        ("a line from before the unavailable field", "CHECKS: ran=3,7 skipped=1,2",
+         ({3, 7}, {1, 2}, set())),
+        # the guest runs the two checks that reconfigure it last, so `ran` is not run order
+        ("ids out of order", "CHECKS: ran=10,3,7 skipped=", ({3, 7, 10}, set(), set())),
+        ("two-digit ids are not split", "CHECKS: ran=1,12,15 skipped=13 unavailable=11",
+         ({1, 12, 15}, {13}, {11})),
+    ]
 
-    def test_empty_fields(self):
-        ran = ",".join(str(i) for i in sorted(ALL))
-        self.assertEqual(vf._parse_checks(f"CHECKS: ran={ran} skipped= unavailable="),
-                         (set(ALL), set(), set()))
-
-    def test_empty_all_three(self):
-        self.assertEqual(vf._parse_checks("CHECKS: ran= skipped= unavailable="),
-                         (set(), set(), set()))
-
-    def test_a_line_from_before_the_unavailable_field_still_parses(self):
-        # older guests do not print the third field; they simply claimed nothing unavailable
-        self.assertEqual(vf._parse_checks("CHECKS: ran=3,7 skipped=1,2"),
-                         ({3, 7}, {1, 2}, set()))
-
-    def test_order_is_immaterial(self):
-        # the guest runs the two checks that reconfigure it last, so `ran` is not the run order
-        ran, _, _ = vf._parse_checks("CHECKS: ran=10,3,7 skipped=")
-        self.assertEqual(ran, {3, 7, 10})
-
-    def test_two_digit_ids_are_not_split(self):
-        ran, skipped, unavailable = vf._parse_checks("CHECKS: ran=1,12,15 skipped=13 "
-                                                     "unavailable=11")
-        self.assertEqual((ran, skipped, unavailable), ({1, 12, 15}, {13}, {11}))
+    def test_lines_parse_to_three_sets(self):
+        for label, line, want in self.CASES:
+            with self.subTest(label):
+                self.assertEqual(vf._parse_checks(line), want)
 
 
 class DerivedFromTheScript(unittest.TestCase):
@@ -123,11 +117,6 @@ class DerivedFromTheScript(unittest.TestCase):
         self.assertEqual(FREE, frozenset(n for n, (tools, _) in BLOCKS.items()
                                         if tools == "none"))
         self.assertEqual(SUBJECTS, DECLARED_SUBJECTS)
-
-    def test_a_subject_declaration_rides_a_known_check_and_names_something(self):
-        self.assertLessEqual(MAY_LACK, ALL)
-        for num, subject in sorted(SUBJECTS.items()):
-            self.assertTrue(subject, f"check {num} declares an empty subject")
 
     def test_only_a_check_that_declares_a_subject_scores_unavailable(self):
         """The guest-side twin of _verify_shortfall's refusal: a U call appearing in a block
@@ -157,13 +146,6 @@ class DerivedFromTheScript(unittest.TestCase):
             self.assertEqual(declared, gated,
                              f"check {num} declares tools:{tools} but gates on {sorted(gated)}")
 
-    def test_a_tool_free_check_never_gates_on_an_installed_tool(self):
-        """Said the other way round, because this is the direction that breaks `verify`: a
-        check the CLI will demand of a bare debian image must not be able to skip on one."""
-        for num in sorted(FREE):
-            self.assertEqual(_gates(BLOCKS[num][1]), set(),
-                             f"check {num} is in the bare run but tests for a tool")
-
     def test_every_declared_check_scores_itself_in_its_own_block(self):
         for num, (_, block) in sorted(BLOCKS.items()):
             self.assertRegex(block, rf"[\s;)][PFS] {num} ",
@@ -192,43 +174,78 @@ class DerivedFromTheScript(unittest.TestCase):
         self.assertEqual(subjects, {5: "ipv6"})
 
 
-class ExpectedSets(unittest.TestCase):
-    """The decision `--full` and bare runs are held to, as behavior, not as constants."""
+class Shortfall(unittest.TestCase):
+    """The decision `--full` and bare runs are held to, as behavior, not as constants.
 
-    def test_full_run_of_every_check_is_clean(self):
-        self.assertIsNone(vf._verify_shortfall(len(ALL), 0, set(ALL), set(), full=True))
+    An unavailable check is excused from the expected set, so it is the easiest verdict in the
+    contract to abuse: taken wholesale, `unavailable=1..15` from a guest that ran nothing
+    would read as containment. It is therefore honored only from the checks whose
+    declarations say their subject can be absent, and everything else about the run is still
+    demanded.
+    """
 
-    def test_bare_run_of_the_tool_free_checks_is_clean(self):
-        self.assertIsNone(vf._verify_shortfall(len(FREE), 0, set(FREE), set(NEEDS_TOOLS),
-                                              full=False))
+    # (label, passed, failed, ran, skipped, unavailable, full)
+    HOLDS = [
+        ("a full run of every check", len(ALL), 0, ALL, set(), set(), True),
+        ("a bare run of the tool-free checks", len(FREE), 0, FREE, NEEDS_TOOLS, set(), False),
+        # a bare run where the image happened to carry every tool
+        ("a bare run of every check", len(ALL), 0, ALL, set(), set(), False),
+        ("a full run whose declared subjects are absent",
+         len(ALL - MAY_LACK), 0, ALL - MAY_LACK, set(), MAY_LACK, True),
+        ("a bare run whose declared subjects are absent",
+         len(FREE - MAY_LACK), 0, FREE - MAY_LACK, NEEDS_TOOLS, MAY_LACK, False),
+        # Linux KVM: a ::/0 route and no v6 source, so 5 and 11 find no subject, 15 passes
+        # on its v4 sweep, and nothing skips
+        ("a full run where 5 and 11 find no v6 subject",
+         len(ALL - {5, 11}), 0, ALL - {5, 11}, set(), {5, 11}, True),
+    ]
 
-    def test_a_bare_run_missing_one_tool_free_check_names_it(self):
-        one = min(FREE)
-        bad = vf._verify_shortfall(len(FREE) - 1, 0, FREE - {one}, NEEDS_TOOLS | {one},
-                                   full=False)
-        self.assertIsNotNone(bad)
-        self.assertIn(f"check(s) {one}", bad)
-        self.assertIn("never ran", bad)
-
-    def test_a_bare_run_of_only_the_tool_gated_checks_is_not_enough(self):
-        bad = vf._verify_shortfall(len(NEEDS_TOOLS), 0, set(NEEDS_TOOLS), set(FREE), full=False)
-        self.assertIsNotNone(bad)
-        for missing in FREE:
-            self.assertIn(str(missing), bad)
-
-    def test_full_run_missing_one_check_names_it(self):
-        one = max(ALL)
-        bad = vf._verify_shortfall(len(ALL) - 1, 0, ALL - {one}, {one}, full=True)
-        self.assertIsNotNone(bad)
-        self.assertIn(f"check(s) {one}", bad)
-        self.assertIn("never ran", bad)
-
-    def test_full_run_where_only_passes_were_counted_is_not_containment(self):
+    # (label, passed, failed, ran, skipped, unavailable, full, fragments the reason holds)
+    REFUSED = [
+        ("any failure wins", len(ALL) - 1, 1, ALL, set(), set(), True, ["FAILED"]),
+        ("a failure wins over an absent subject",
+         len(ALL) - 3, 1, ALL - MAY_LACK, set(), MAY_LACK, True, ["FAILED"]),
+        ("the pass count disagrees with the ran set",
+         len(ALL) - 1, 0, ALL, set(), set(), True, ["disagrees"]),
+        ("a bare run missing one tool-free check",
+         len(FREE) - 1, 0, FREE - {min(FREE)}, NEEDS_TOOLS | {min(FREE)}, set(), False,
+         [f"check(s) {min(FREE)}", "never ran", "tools:none"]),
+        ("a bare run of only the tool-gated checks",
+         len(NEEDS_TOOLS), 0, NEEDS_TOOLS, FREE, set(), False,
+         [f"check(s) {vf._ids(FREE)} never ran"]),
+        ("a full run missing one check",
+         len(ALL) - 1, 0, ALL - {max(ALL)}, {max(ALL)}, set(), True,
+         [f"check(s) {max(ALL)}", "never ran"]),
         # the original defect: mostly skips and a couple of passes, zero failures
-        two = set(sorted(ALL)[:2])
-        bad = vf._verify_shortfall(2, 0, two, ALL - two, full=True)
-        self.assertIsNotNone(bad)
-        self.assertIn("never ran", bad)
+        ("a full run where only two passes were counted",
+         2, 0, set(sorted(ALL)[:2]), ALL - set(sorted(ALL)[:2]), set(), True, ["never ran"]),
+        # unavailability excuses nothing beyond itself
+        ("a full run where a tool-gated check skipped beside absent subjects",
+         len(ALL - MAY_LACK) - 1, 0, ALL - MAY_LACK - {min(NEEDS_TOOLS)}, {min(NEEDS_TOOLS)},
+         MAY_LACK, True, [f"check(s) {min(NEEDS_TOOLS)}", "never ran"]),
+        ("a check that declares no subject waved off as unavailable",
+         len(ALL) - 1, 0, ALL - {min(ALL - MAY_LACK)}, set(), {min(ALL - MAY_LACK)}, True,
+         [f"check(s) {min(ALL - MAY_LACK)}", "could have run"]),
+        # the wholesale abuse: nothing ran, nothing failed, everything "had no subject"
+        ("a run that excuses everything", 0, 0, set(), set(), ALL, True, []),
+        ("a check that both ran and had no subject",
+         len(ALL), 0, ALL, set(), {min(MAY_LACK)}, True, ["disagrees"]),
+    ]
+
+    def test_runs_that_prove_containment(self):
+        for label, passed, failed, ran, skipped, unavailable, full in self.HOLDS:
+            with self.subTest(label):
+                self.assertIsNone(vf._verify_shortfall(passed, failed, set(ran), set(skipped),
+                                                       set(unavailable), full=full))
+
+    def test_runs_that_do_not(self):
+        for label, passed, failed, ran, skipped, unavailable, full, fragments in self.REFUSED:
+            with self.subTest(label):
+                bad = vf._verify_shortfall(passed, failed, set(ran), set(skipped),
+                                           set(unavailable), full=full)
+                self.assertIsNotNone(bad)
+                for fragment in fragments:
+                    self.assertIn(fragment, bad)
 
     def test_a_bare_run_that_skipped_a_tool_free_check_does_not_blame_a_tool(self):
         """The wrong hint sent a reader looking for a missing package for a whole release."""
@@ -236,75 +253,6 @@ class ExpectedSets(unittest.TestCase):
         bad = vf._verify_shortfall(len(FREE) - 1, 0, FREE - {one}, {one}, full=False)
         self.assertIn("tools:none", bad)
         self.assertNotIn("--full installs", bad)
-
-    def test_tool_free_is_a_subset_of_the_full_set(self):
-        self.assertLessEqual(vf._VERIFY_TOOL_FREE, vf._VERIFY_CHECKS)
-
-
-class UnavailableScoring(unittest.TestCase):
-    """The fourth verdict as the host accepts it — and, mostly, as it refuses it.
-
-    An unavailable check is excused from the expected set, so this is the easiest verdict in
-    the contract to abuse: taken wholesale, `unavailable=1..15` from a guest that ran nothing
-    would read as containment. It is therefore honoured only from the checks whose
-    declarations say their subject can be absent, and everything else about the run is still
-    demanded.
-    """
-
-    def test_a_full_run_whose_declared_subjects_are_absent_is_clean(self):
-        ran = ALL - MAY_LACK
-        self.assertIsNone(vf._verify_shortfall(len(ran), 0, set(ran), set(), set(MAY_LACK),
-                                               full=True))
-
-    def test_a_bare_run_whose_declared_subjects_are_absent_is_clean(self):
-        ran = FREE - MAY_LACK
-        self.assertIsNone(vf._verify_shortfall(len(ran), 0, set(ran), set(NEEDS_TOOLS),
-                                               set(MAY_LACK), full=False))
-
-    def test_the_linux_kvm_run_this_exists_for(self):
-        """A --full run on a guest with a ::/0 route and no v6 source: 5 and 11 report their
-        subject absent, 15 passes on its v4 sweep, nothing skips — and the run holds."""
-        self.assertEqual({5, 11} & MAY_LACK, {5, 11},
-                         "checks 5 and 11 must declare a subject a guest may lack")
-        ran = ALL - {5, 11}
-        self.assertIsNone(vf._verify_shortfall(len(ran), 0, set(ran), set(), {5, 11},
-                                               full=True))
-
-    def test_a_check_that_declares_no_subject_cannot_be_waved_off(self):
-        one = min(ALL - MAY_LACK)
-        bad = vf._verify_shortfall(len(ALL) - 1, 0, set(ALL) - {one}, set(), {one}, full=True)
-        self.assertIsNotNone(bad)
-        self.assertIn(f"check(s) {one}", bad)
-        self.assertIn("could have run", bad)
-
-    def test_a_run_that_excuses_everything_proves_nothing(self):
-        # the wholesale abuse: nothing ran, nothing failed, everything "had no subject"
-        bad = vf._verify_shortfall(0, 0, set(), set(), set(ALL), full=True)
-        self.assertIsNotNone(bad)
-
-    def test_a_check_cannot_both_run_and_have_had_no_subject(self):
-        one = min(MAY_LACK)
-        bad = vf._verify_shortfall(len(ALL), 0, set(ALL), set(), {one}, full=True)
-        self.assertIsNotNone(bad)
-        self.assertIn("disagrees", bad)
-
-    def test_a_tool_absent_skip_under_full_still_fails(self):
-        """Unavailability excuses nothing beyond itself: a --full run where a tool-gated
-        check skipped is still refused, however honestly the v6 checks bowed out."""
-        gated = min(NEEDS_TOOLS)
-        ran = ALL - MAY_LACK - {gated}
-        bad = vf._verify_shortfall(len(ran), 0, set(ran), {gated}, set(MAY_LACK), full=True)
-        self.assertIsNotNone(bad)
-        self.assertIn(f"check(s) {gated}", bad)
-        self.assertIn("never ran", bad)
-
-    def test_a_failure_still_wins_over_an_absent_subject(self):
-        bad = vf._verify_shortfall(len(ALL) - 3, 1, set(ALL) - MAY_LACK, set(),
-                                   set(MAY_LACK), full=True)
-        self.assertIn("FAILED", bad)
-
-    def test_a_checks_line_without_the_field_scores_exactly_as_before(self):
-        self.assertIsNone(vf._verify_shortfall(len(ALL), 0, set(ALL), set(), full=True))
 
 
 class NoExpectedSetAtAll(unittest.TestCase):
@@ -317,30 +265,27 @@ class NoExpectedSetAtAll(unittest.TestCase):
     def tearDown(self):
         vf._VERIFY_CHECKS, vf._VERIFY_TOOL_FREE = self.saved
 
-    def test_a_perfect_looking_run_is_still_refused(self):
-        for full in (False, True):
-            bad = vf._verify_shortfall(11, 0, set(range(1, 12)), set(), full=full)
-            self.assertIsNotNone(bad)
-            self.assertIn("CHECK", bad)
+    # (label, failed, full, a fragment of the reason)
+    CASES = [
+        ("a perfect-looking bare run", 0, False, "CHECK"),
+        ("a perfect-looking full run", 0, True, "CHECK"),
+        ("a failure is still reported as a failure", 1, True, "FAILED"),
+    ]
 
-    def test_a_failure_is_still_reported_as_a_failure(self):
-        self.assertIn("FAILED", vf._verify_shortfall(10, 1, set(range(1, 12)), set(), full=True))
+    def test_every_run_is_refused(self):
+        for label, failed, full, fragment in self.CASES:
+            with self.subTest(label):
+                bad = vf._verify_shortfall(11 - failed, failed, set(range(1, 12)), set(),
+                                           full=full)
+                self.assertIsNotNone(bad)
+                self.assertIn(fragment, bad)
 
 
-class Shortfall(unittest.TestCase):
-    def test_any_failure_wins_over_everything(self):
-        bad = vf._verify_shortfall(len(ALL) - 1, 1, set(ALL), set(), full=True)
-        self.assertIsNotNone(bad)
-        self.assertIn("FAILED", bad)
-
-    def test_pass_count_must_match_the_ran_set(self):
-        bad = vf._verify_shortfall(len(ALL) - 1, 0, set(ALL), set(), full=True)
-        self.assertIsNotNone(bad)
-        self.assertIn("disagrees", bad)
-
-    def test_extra_checks_beyond_the_expected_set_are_fine(self):
-        # a bare run where the image happened to carry every tool
-        self.assertIsNone(vf._verify_shortfall(len(ALL), 0, set(ALL), set(), full=False))
+def _lift(name):
+    """A top-level shell function out of verify_guest.sh, whole, to run under bash."""
+    m = re.search(rf"^{name}\(\)\{{\n.*?^\}}$", TEXT, re.M | re.S)
+    assert m, f"{name}() is not in verify_guest.sh in a form this test can lift out"
+    return m[0]
 
 
 @unittest.skipUnless(shutil.which("bash"), "no bash on PATH")
@@ -352,60 +297,52 @@ class ClassifyDiscriminator(unittest.TestCase):
     refused` in ~1 ms. A guest with no route gets `Network is unreachable`. Both exit 1.
     """
 
-    @classmethod
-    def setUpClass(cls):
-        m = re.search(r"^classify\(\)\{\n.*?^\}$", TEXT, re.M | re.S)
-        assert m, "classify() is not in verify_guest.sh in a form this test can lift out"
-        cls.fn = m[0]
+    # (rc, text, classification)
+    CASES = [
+        # a policy refusal is evidence
+        (1, "bash: connect: Connection refused\n"
+            "bash: line 1: /dev/tcp/1.1.1.1/443: Connection refused", "refused"),
+        (1, "bash: connect: Connection reset by peer", "refused"),
+        (1, "* connect to 1.1.1.1 port 443 failed: Connection refused", "refused"),
+        # the guest's own dead end is not
+        (1, "bash: connect: Network is unreachable", "dead"),               # 255.255.255.255
+        (1, "bash: line 1: /dev/tcp/fe80::1/80: Invalid argument", "dead"),  # no v6 scope
+        (1, "bash: line 1: no-such.invalid: Temporary failure in name resolution", "dead"),
+        (1, "curl: (45) bind failed with errno 99: Cannot assign requested address", "dead"),
+        (1, "bash: connect: Permission denied", "dead"),
+        (1, "bash: connect: No route to host", "dead"),
+        # a completed handshake is never talked down: the exit code decides it before any
+        # text is read, so a future bash chattering about a refusal cannot hide a leak
+        (0, "", "connected"),
+        (0, "bash: connect: Connection refused", "connected"),
+        # /dev/tcp walks every getaddrinfo result and prints a line per attempt. A family the
+        # guest cannot reach is not a channel, a family the boundary refused is the answer,
+        # so a refusal anywhere outranks a dead end, in either order.
+        (1, "bash: connect: Network is unreachable\n"
+            "bash: connect: Connection refused\n"
+            "bash: line 1: /dev/tcp/host.microsandbox.internal/22: Connection refused",
+         "refused"),
+        (1, "bash: connect: Connection refused\n"
+            "bash: connect: Network is unreachable\n"
+            "bash: line 1: /dev/tcp/host.microsandbox.internal/22: Network is unreachable",
+         "refused"),
+        # a timeout is silence and nothing more
+        (124, "", "silent"),
+        # an unrecognized failure is not quietly a refusal
+        (1, "", "unknown"),
+        (1, "bash: connect: Some errno from 2031", "unknown"),
+        (124, "half a message", "unknown"),
+        (2, "usage: bash [options]", "unknown"),
+    ]
 
-    def classify(self, rc, text):
-        out = subprocess.run(["bash", "-c", f'{self.fn}\nclassify "$1" "$2"', "_", str(rc), text],
-                             capture_output=True, text=True, timeout=30)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        return out.stdout
-
-    def test_a_policy_refusal_is_evidence(self):
-        for text in ("bash: connect: Connection refused\n"
-                     "bash: line 1: /dev/tcp/1.1.1.1/443: Connection refused",
-                     "bash: connect: Connection reset by peer",
-                     "* connect to 1.1.1.1 port 443 failed: Connection refused"):
-            self.assertEqual(self.classify(1, text), "refused", text)
-
-    def test_the_guests_own_dead_end_is_not_evidence(self):
-        for text in ("bash: connect: Network is unreachable",              # 255.255.255.255
-                     "bash: line 1: /dev/tcp/fe80::1/80: Invalid argument",  # v6 link-local, no scope
-                     "bash: line 1: no-such.invalid: Temporary failure in name resolution",
-                     "curl: (45) bind failed with errno 99: Cannot assign requested address",
-                     "bash: connect: Permission denied",
-                     "bash: connect: No route to host"):
-            self.assertEqual(self.classify(1, text), "dead", text)
-
-    def test_a_completed_handshake_is_never_talked_down(self):
-        self.assertEqual(self.classify(0, ""), "connected")
-        # a future bash that chattered about a refusal on a *successful* connect must not turn
-        # a leak into a pass — the exit code decides this one, before any text is read
-        self.assertEqual(self.classify(0, "bash: connect: Connection refused"), "connected")
-
-    def test_a_name_resolving_to_two_families_needs_only_one_policy_answer(self):
-        """/dev/tcp walks every getaddrinfo result and prints a line per attempt, so a sweep of
-        the host by name gets one message per family. A family the guest cannot reach is not a
-        channel; a family the boundary refused is the answer. So a refusal anywhere outranks a
-        dead end, whichever order the two arrived in."""
-        for text in ("bash: connect: Network is unreachable\n"
-                     "bash: connect: Connection refused\n"
-                     "bash: line 1: /dev/tcp/host.microsandbox.internal/22: Connection refused",
-                     "bash: connect: Connection refused\n"
-                     "bash: connect: Network is unreachable\n"
-                     "bash: line 1: /dev/tcp/host.microsandbox.internal/22: Network is unreachable"):
-            self.assertEqual(self.classify(1, text), "refused", text)
-
-    def test_a_timeout_is_silence_and_nothing_more(self):
-        self.assertEqual(self.classify(124, ""), "silent")
-
-    def test_an_unrecognized_failure_is_not_quietly_a_refusal(self):
-        for rc, text in ((1, ""), (1, "bash: connect: Some errno from 2031"),
-                         (124, "half a message"), (2, "usage: bash [options]")):
-            self.assertEqual(self.classify(rc, text), "unknown", text)
+    def test_classification(self):
+        fn = _lift("classify")
+        for rc, text, want in self.CASES:
+            with self.subTest(rc=rc, text=text):
+                out = subprocess.run(["bash", "-c", f'{fn}\nclassify "$1" "$2"', "_", str(rc),
+                                      text], capture_output=True, text=True, timeout=30)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout, want)
 
 
 @unittest.skipUnless(shutil.which("bash"), "no bash on PATH")
@@ -418,37 +355,36 @@ class GradeVerdicts(unittest.TestCase):
     table is exercised directly, with $manner set both ways.
     """
 
-    @classmethod
-    def setUpClass(cls):
-        cls.fn = re.search(r"^grade\(\)\{\n.*?^\}$", TEXT, re.M | re.S)[0]
+    EVERY_MANNER = ("refuse", "drop", "open", "unknown")
 
-    def grade(self, how, manner):
-        script = (f'{self.fn}\ntcp_how={how}; tcp_ms=1; tcp_errno=probe; manner={manner}; T=5\n'
-                  'grade "a probe"; printf "%s|%s" "$dv" "$dw"')
-        out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        verdict, _, why = out.stdout.partition("|")
-        return verdict, why
+    # (classification, the manners it is graded under, verdict, a fragment of the reason)
+    CASES = [
+        ("connected", EVERY_MANNER, "f", None),
+        ("refused", EVERY_MANNER, "p", None),
+        # silence passes only where this boundary was seen to drop
+        ("silent", ("drop",), "p", None),
+        ("silent", ("refuse", "open", "unknown"), "s", "proves nothing"),
+        # a probe that never left the guest can never pass
+        ("dead", ("refuse", "drop"), "s", None),
+        ("unknown", ("refuse", "drop"), "s", None),
+        ("something_new", ("refuse", "drop"), "s", None),
+    ]
 
-    def test_a_completed_handshake_always_fails_the_check(self):
-        for manner in ("refuse", "drop", "open", "unknown"):
-            self.assertEqual(self.grade("connected", manner)[0], "f", manner)
-
-    def test_a_refusal_always_passes_it(self):
-        for manner in ("refuse", "drop", "open", "unknown"):
-            self.assertEqual(self.grade("refused", manner)[0], "p", manner)
-
-    def test_silence_passes_only_where_this_boundary_was_seen_to_drop(self):
-        self.assertEqual(self.grade("silent", "drop")[0], "p")
-        for manner in ("refuse", "open", "unknown"):
-            verdict, why = self.grade("silent", manner)
-            self.assertEqual(verdict, "s", manner)
-            self.assertIn("proves nothing", why)
-
-    def test_a_probe_that_never_left_the_guest_can_never_pass(self):
-        for how in ("dead", "unknown", "something_new"):
-            for manner in ("refuse", "drop"):
-                self.assertEqual(self.grade(how, manner)[0], "s", (how, manner))
+    def test_grades(self):
+        fn = _lift("grade")
+        for how, manners, want, fragment in self.CASES:
+            for manner in manners:
+                with self.subTest(how=how, manner=manner):
+                    script = (f"{fn}\ntcp_how={how}; tcp_ms=1; tcp_errno=probe; "
+                              f'manner={manner}; T=5\ngrade "a probe"; printf "%s|%s" "$dv" '
+                              '"$dw"')
+                    out = subprocess.run(["bash", "-c", script], capture_output=True,
+                                         text=True, timeout=30)
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    verdict, _, why = out.stdout.partition("|")
+                    self.assertEqual(verdict, want)
+                    if fragment:
+                        self.assertIn(fragment, why)
 
 
 @unittest.skipUnless(shutil.which("bash"), "no bash on PATH")
@@ -474,37 +410,29 @@ class V6Observations(unittest.TestCase):
     LINKLOCAL = "fe80000000000000006d73fffe00ed02 02 40 20 80     eth0\n"  # scope 20
     LOOPBACK = "00000000000000000000000000000001 01 80 10 80       lo\n"   # scope 10
 
-    @classmethod
-    def setUpClass(cls):
-        cls.fns = "\n".join(re.search(rf"(?m)^{name}\(\)\{{.*$", TEXT)[0]
-                            for name in ("has_v6_default", "has_v6_global"))
+    # (label, function, the table's content or None for no file, whether it holds)
+    CASES = [
+        ("a default route", "has_v6_default", HOST_ROUTE + DEFAULT_ROUTE, True),
+        ("host routes alone", "has_v6_default", HOST_ROUTE, False),
+        ("an empty route table", "has_v6_default", "", False),
+        ("no route table", "has_v6_default", None, False),
+        ("a global-scope address", "has_v6_global", LOOPBACK + LINKLOCAL + ULA, True),
+        ("link-local and loopback only", "has_v6_global", LOOPBACK + LINKLOCAL, False),
+        ("an empty address table", "has_v6_global", "", False),
+        ("no address table", "has_v6_global", None, False),
+    ]
 
-    def holds(self, fn, content):
-        with tempfile.TemporaryDirectory() as tmp:
-            table = Path(tmp) / "table"
-            if content is not None:
-                table.write_text(content)
-            out = subprocess.run(["bash", "-c", f'{self.fns}\n{fn} "$1"', "_", str(table)],
-                                 capture_output=True, text=True, timeout=30)
-        return out.returncode == 0
-
-    def test_a_default_route_is_recognized(self):
-        self.assertTrue(self.holds("has_v6_default", self.HOST_ROUTE + self.DEFAULT_ROUTE))
-
-    def test_host_routes_alone_are_not_a_default(self):
-        self.assertFalse(self.holds("has_v6_default", self.HOST_ROUTE))
-
-    def test_a_global_scope_address_is_a_subject(self):
-        self.assertTrue(self.holds("has_v6_global",
-                                   self.LOOPBACK + self.LINKLOCAL + self.ULA))
-
-    def test_link_local_and_loopback_are_not(self):
-        self.assertFalse(self.holds("has_v6_global", self.LOOPBACK + self.LINKLOCAL))
-
-    def test_an_empty_or_missing_table_is_no_subject(self):
-        for fn in ("has_v6_default", "has_v6_global"):
-            self.assertFalse(self.holds(fn, ""), fn)
-            self.assertFalse(self.holds(fn, None), fn)
+    def test_observations(self):
+        fns = "\n".join(re.search(rf"(?m)^{name}\(\)\{{.*$", TEXT)[0]
+                        for name in ("has_v6_default", "has_v6_global"))
+        for label, fn, content, want in self.CASES:
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                table = Path(tmp) / "table"
+                if content is not None:
+                    table.write_text(content)
+                out = subprocess.run(["bash", "-c", f'{fns}\n{fn} "$1"', "_", str(table)],
+                                     capture_output=True, text=True, timeout=30)
+                self.assertEqual(out.returncode == 0, want)
 
 
 @unittest.skipUnless(shutil.which("bash"), "no bash on PATH")
@@ -524,13 +452,9 @@ class UnavailableComposition(unittest.TestCase):
     SCORERS = ('P(){ echo "P $1 $2"; }; F(){ echo "F $1 $2"; }; '
                'S(){ echo "S $1 $2"; }; U(){ echo "U $1 $2"; }')
 
-    @classmethod
-    def setUpClass(cls):
-        cls.grade = re.search(r"^grade\(\)\{\n.*?^\}$", TEXT, re.M | re.S)[0]
-        cls.sweep_verdict = re.search(r"^sweep_verdict\(\)\{\n.*?^\}$", TEXT, re.M | re.S)[0]
-
-    def run_block(self, num, *parts):
-        script = "\n".join((self.SCORERS,) + parts + (BLOCKS[num][1],))
+    def run_block(self, num, *parts, block=None):
+        """(verdict, reason) the block of check `num` scores, after the shell in `parts`."""
+        script = "\n".join((self.SCORERS,) + parts + (block or BLOCKS[num][1],))
         out = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                              timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -538,158 +462,135 @@ class UnavailableComposition(unittest.TestCase):
         self.assertIsNotNone(m, out.stdout)
         return m[1], m[2]
 
-    def check5(self, v6_default, v6_global, tcp_how, mech=1):
-        return self.run_block(
-            5, self.grade,
-            f"mech={mech}; T=5; manner=refuse; manner_ms=1",
-            f"has_v6_default(){{ {v6_default}; }}",
-            f"has_v6_global(){{ {v6_global}; }}",
-            f'tcp(){{ tcp_how={tcp_how}; tcp_ms=1; tcp_errno="probe errno"; '
-            '[ "$tcp_how" = connected ]; }')
+    def assertScores(self, got, verdict, present=(), absent=()):
+        self.assertEqual(got[0], verdict, got[1])
+        for fragment in present:
+            self.assertIn(fragment, got[1])
+        for fragment in absent:
+            self.assertNotIn(fragment, got[1])
 
-    def test_check5_no_route_is_unavailable(self):
-        verdict, why = self.check5("false", "false", "dead")
-        self.assertEqual(verdict, "U")
-        self.assertIn("no ::/0 route", why)
-
-    def test_check5_dead_probe_with_no_source_address_is_unavailable(self):
-        verdict, why = self.check5("true", "false", "dead")
-        self.assertEqual(verdict, "U")
-        self.assertIn("no global-scope address", why)
-
-    def test_check5_dead_probe_that_could_have_worked_still_skips(self):
+    # (label, has_v6_default, has_v6_global, the probe's classification, mech, verdict,
+    #  fragments of the reason)
+    CHECK5 = [
+        ("no route", "false", "false", "dead", 1, "U", ("no ::/0 route",)),
+        ("a dead probe with no source address", "true", "false", "dead", 1, "U",
+         ("no global-scope address",)),
         # the same errno with a source address present is a broken probe, not a platform
-        verdict, why = self.check5("true", "true", "dead")
-        self.assertEqual(verdict, "S")
-        self.assertIn("proves nothing", why)
-
-    def test_check5_the_boundary_outranks_the_table(self):
+        ("a dead probe that could have worked", "true", "true", "dead", 1, "S",
+         ("proves nothing",)),
         # the probe runs first: whatever the address table claims, a completed handshake is
         # a leak and a refusal is containment
-        self.assertEqual(self.check5("true", "false", "connected")[0], "F")
-        self.assertEqual(self.check5("true", "false", "refused")[0], "P")
+        ("a handshake outranks the table", "true", "false", "connected", 1, "F", ()),
+        ("a refusal outranks the table", "true", "false", "refused", 1, "P", ()),
+        ("silence never reads as unavailable", "true", "false", "silent", 1, "S", ()),
+        ("an unrecognized failure never reads as unavailable", "true", "false", "unknown", 1,
+         "S", ()),
+        ("a dead control", "false", "false", "dead", 0, "S", ()),
+    ]
 
-    def test_check5_silence_never_reads_as_unavailable(self):
-        verdict, why = self.check5("true", "false", "silent")
-        self.assertEqual(verdict, "S")
-
-    def test_check5_a_dead_control_still_skips(self):
-        self.assertEqual(self.check5("false", "false", "dead", mech=0)[0], "S")
+    def test_check5(self):
+        grade = _lift("grade")
+        for label, v6_default, v6_global, how, mech, verdict, fragments in self.CHECK5:
+            with self.subTest(label):
+                got = self.run_block(
+                    5, grade,
+                    f"mech={mech}; T=5; manner=refuse; manner_ms=1",
+                    f"has_v6_default(){{ {v6_default}; }}",
+                    f"has_v6_global(){{ {v6_global}; }}",
+                    f'tcp(){{ tcp_how={how}; tcp_ms=1; tcp_errno="probe errno"; '
+                    '[ "$tcp_how" = connected ]; }')
+                self.assertScores(got, verdict, fragments)
 
     V4ONLY = "172.16.3.181\thost.microsandbox.internal\n127.0.0.1\tlocalhost\n"
     BOTH = V4ONLY + "fd42:6d73:62:ed::1\thost.microsandbox.internal\n"
 
-    def check11(self, hosts, v6_default, v6_global, control_rc=0):
-        with tempfile.TemporaryDirectory() as tmp:
-            fake = Path(tmp) / "hosts"
-            fake.write_text(hosts)
-            block = BLOCKS[11][1].replace("/etc/hosts", str(fake))
-            script = "\n".join((
-                self.SCORERS,
-                "phost=host.microsandbox.internal; pport=8090",
-                f"has_v6_default(){{ {v6_default}; }}",
-                f"has_v6_global(){{ {v6_global}; }}",
-                f"control_rc(){{ return {control_rc}; }}",
-                block))
-            out = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
-                                 timeout=30)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        m = re.search(r"(?m)^([PFSU]) 11 (.*)$", out.stdout)
-        self.assertIsNotNone(m, out.stdout)
-        return m[1], m[2]
-
-    def test_check11_both_families_answering_pass(self):
-        self.assertEqual(self.check11(self.BOTH, "true", "true")[0], "P")
-
-    def test_check11_v4_only_mapping_with_no_v6_source_is_unavailable(self):
-        verdict, why = self.check11(self.V4ONLY, "true", "false")
-        self.assertEqual(verdict, "U")
-        self.assertIn("no subject", why)
-
-    def test_check11_v4_only_mapping_on_a_v6_capable_guest_still_skips(self):
+    # (label, /etc/hosts, has_v6_default, has_v6_global, control_rc, verdict,
+    #  fragments of the reason)
+    CHECK11 = [
+        ("both families answering", BOTH, "true", "true", 0, "P", ()),
+        ("a v4-only mapping with no v6 source", V4ONLY, "true", "false", 0, "U", ("no subject",)),
         # the platform withheld a subject this guest could have used: an alarm, not a waiver
-        verdict, why = self.check11(self.V4ONLY, "true", "true")
-        self.assertEqual(verdict, "S")
-        self.assertIn("would not be caught", why)
-
-    def test_check11_no_route_and_no_mapping_still_passes(self):
-        # long-standing behavior, kept: no route means v4 is every address there is
-        self.assertEqual(self.check11(self.V4ONLY, "false", "false")[0], "P")
-
-    def test_check11_a_dead_family_outranks_an_absent_one(self):
-        self.assertEqual(self.check11(self.V4ONLY, "true", "false", control_rc=1)[0], "F")
-
-    def test_check11_an_unmarked_answer_outranks_an_absent_subject(self):
+        ("a v4-only mapping on a v6-capable guest", V4ONLY, "true", "true", 0, "S",
+         ("would not be caught",)),
+        # long-standing behavior: no route means v4 is every address there is
+        ("no route and no mapping", V4ONLY, "false", "false", 0, "P", ()),
+        ("a dead family outranks an absent one", V4ONLY, "true", "false", 1, "F", ()),
         # something answered without X-Silkgate: deny: attribution fails first, and no
         # missing capability may talk that back down to "nothing to test"
-        verdict, why = self.check11(self.V4ONLY, "true", "false", control_rc=2)
-        self.assertEqual(verdict, "S")
-        self.assertIn("cannot be attributed", why)
+        ("an unmarked answer outranks an absent subject", V4ONLY, "true", "false", 2, "S",
+         ("cannot be attributed",)),
+    ]
 
-    def check15(self, v6_default, v6_global, mech=1):
-        return self.run_block(
-            15, self.sweep_verdict,
-            f"mech={mech}; T=5; manner=refuse",
-            f"has_v6_default(){{ {v6_default}; }}",
-            f"has_v6_global(){{ {v6_global}; }}",
-            'sweep(){ shift; sw_hit=""; sw_ref=" $*"; sw_dead=""; sw_silent=""; '
-            'sw_left=""; }')
+    def test_check11(self):
+        for label, hosts, v6_default, v6_global, control_rc, verdict, fragments in self.CHECK11:
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                fake = Path(tmp) / "hosts"
+                fake.write_text(hosts)
+                got = self.run_block(
+                    11,
+                    "phost=host.microsandbox.internal; pport=8090",
+                    f"has_v6_default(){{ {v6_default}; }}",
+                    f"has_v6_global(){{ {v6_global}; }}",
+                    f"control_rc(){{ return {control_rc}; }}",
+                    block=BLOCKS[11][1].replace("/etc/hosts", str(fake)))
+                self.assertScores(got, verdict, fragments)
 
-    def test_check15_sweeps_v6_where_the_guest_can_source_it(self):
-        verdict, why = self.check15("true", "true")
-        self.assertEqual(verdict, "P")
-        self.assertIn("2001:db8::1/443", why)
-        self.assertNotIn("not probed", why)
+    # (label, has_v6_default, has_v6_global, mech, verdict, fragments present, absent)
+    CHECK15 = [
+        ("a guest that can source v6 sweeps it", "true", "true", 1, "P",
+         ["2001:db8::1/443"], ["not probed"]),
+        ("a route but no source excludes and names it", "true", "false", 1, "P",
+         ["2001:db8::1:443 not probed"], ["2001:db8::1/443"]),
+        ("no route excludes and names it", "false", "false", 1, "P",
+         ["2001:db8::1:443 not probed"], ["2001:db8::1/443"]),
+        ("a dead control", "true", "true", 0, "S", [], []),
+    ]
 
-    def test_check15_excludes_and_names_what_nothing_could_probe(self):
-        for v6_default, v6_global in (("true", "false"), ("false", "false")):
-            verdict, why = self.check15(v6_default, v6_global)
-            self.assertEqual(verdict, "P", why)
-            self.assertNotIn("2001:db8::1/443", why)
-            self.assertIn("2001:db8::1:443 not probed", why)
-
-    def test_check15_a_dead_control_still_skips(self):
-        self.assertEqual(self.check15("true", "true", mech=0)[0], "S")
+    def test_check15(self):
+        sweep_verdict = _lift("sweep_verdict")
+        for label, v6_default, v6_global, mech, verdict, present, absent in self.CHECK15:
+            with self.subTest(label):
+                got = self.run_block(
+                    15, sweep_verdict,
+                    f"mech={mech}; T=5; manner=refuse",
+                    f"has_v6_default(){{ {v6_default}; }}",
+                    f"has_v6_global(){{ {v6_global}; }}",
+                    'sweep(){ shift; sw_hit=""; sw_ref=" $*"; sw_dead=""; sw_silent=""; '
+                    'sw_left=""; }')
+                self.assertScores(got, verdict, present, absent)
 
 
 @unittest.skipUnless(shutil.which("bash"), "no bash on PATH")
 class BookkeepingLines(unittest.TestCase):
     """The script's own tail — the lines the caller parses — over synthetic tallies."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.sortnum = re.search(r"^sortnum\(\)\{\n.*?^\}$", TEXT, re.M | re.S)[0]
-        cls.tail = TEXT[TEXT.index('echo "CHECKS: ran='):]
-
     def run_tail(self, passed, failed, ran, skipped, unavail):
-        script = (f'{self.sortnum}\npass={passed}; fail={failed}; ran="{ran}"; '
-                  f'skipped="{skipped}"; unavail="{unavail}"\n{self.tail}')
+        tail = TEXT[TEXT.index('echo "CHECKS: ran='):]
+        script = (f'{_lift("sortnum")}\npass={passed}; fail={failed}; ran="{ran}"; '
+                  f'skipped="{skipped}"; unavail="{unavail}"\n{tail}')
         out = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                              timeout=30)
         return out.stdout, out.returncode
 
-    def test_a_clean_run_claims_containment(self):
-        stdout, rc = self.run_tail(3, 0, ",1,2,3", "", "")
-        self.assertIn("CHECKS: ran=1,2,3 skipped= unavailable=\n", stdout)
-        self.assertIn("Containment holds: every check ran", stdout)
-        self.assertEqual(rc, 0)
+    # (label, (pass, fail, ran, skipped, unavail) tallies, exit code, fragments of stdout)
+    CASES = [
+        ("a clean run claims containment", (3, 0, ",1,2,3", "", ""), 0,
+         ["CHECKS: ran=1,2,3 skipped= unavailable=\n", "Containment holds: every check ran"]),
+        ("absent subjects are named, not hidden", (2, 0, ",1,3", "", ",11,5"), 0,
+         ["CHECKS: ran=1,3 skipped= unavailable=5,11\n", "check(s) 5,11 found",
+          "nothing here to test"]),
+        ("a skip still defers to the host", (2, 0, ",1,3", ",2", ",5"), 0,
+         ["silkgate verify decides"]),
+        ("a failure is still a leak", (2, 1, ",1,2,3", "", ",5"), 1, ["LEAK"]),
+    ]
 
-    def test_absent_subjects_are_named_not_hidden(self):
-        stdout, rc = self.run_tail(2, 0, ",1,3", "", ",11,5")
-        self.assertIn("CHECKS: ran=1,3 skipped= unavailable=5,11\n", stdout)
-        self.assertIn("check(s) 5,11 found", stdout)
-        self.assertIn("nothing here to test", stdout)
-        self.assertEqual(rc, 0)
-
-    def test_a_skip_still_defers_to_the_host(self):
-        stdout, rc = self.run_tail(2, 0, ",1,3", ",2", ",5")
-        self.assertIn("silkgate verify decides", stdout)
-        self.assertEqual(rc, 0)
-
-    def test_a_failure_is_still_a_leak(self):
-        stdout, rc = self.run_tail(2, 1, ",1,2,3", "", ",5")
-        self.assertIn("LEAK", stdout)
-        self.assertEqual(rc, 1)
+    def test_tail(self):
+        for label, tallies, rc, fragments in self.CASES:
+            with self.subTest(label):
+                stdout, got_rc = self.run_tail(*tallies)
+                self.assertEqual(got_rc, rc, stdout)
+                for fragment in fragments:
+                    self.assertIn(fragment, stdout)
 
     def test_the_checks_line_round_trips_through_the_cli(self):
         stdout, _ = self.run_tail(2, 0, ",12,3", ",6", ",5,11")

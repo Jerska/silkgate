@@ -20,8 +20,9 @@ image, that mitmproxy resolves `localhost` to the loopback the recorder bound, a
 guest's denied sendto really produces no arrival — are named in the report that accompanies
 these changes, each with the host command that settles it.
 
-The CLI package is loaded through clipkg; importing it touches no state on disk. A fake `msb` goes on PATH for the argv and reaping tests, because
-those call which() and would otherwise die naming an install command.
+The CLI package is loaded through clipkg; importing it touches no state on disk. A fake `msb`
+goes on PATH for the argv and reaping tests, because those call which() and would otherwise
+die naming an install command.
 """
 import http.client
 import json
@@ -256,20 +257,22 @@ class RecorderRule(unittest.TestCase):
     def matched(self, method, path, port=None):
         return self.ruleset.match("localhost", path, method, port or self.recorder_port)
 
-    def test_the_composed_ruleset_parses(self):
-        self.assertTrue(self.ruleset.rules)
-
     def test_post_to_the_recorder_path_matches_and_injects(self):
         rule = self.matched("POST", "/verify/record/replace")
         self.assertIsNotNone(rule)
         self.assertEqual(rule.inject_auth, vf._VERIFY_SECRET_NAME)
 
-    def test_the_method_the_fixture_expects_to_be_refused_matches_nothing(self):
-        self.assertIsNone(self.matched("GET", "/verify/record/method"))
+    # (label, method, path, port or None for the recorder's)
+    UNMATCHED = [
+        ("the method the fixture expects to be refused", "GET", "/verify/record/method", None),
+        ("the recorder path on another port", "POST", "/verify/record/replace", 443),
+        ("another path on the recorder's port", "POST", "/elsewhere", None),
+    ]
 
-    def test_the_rule_is_scoped_to_one_port_and_one_path_prefix(self):
-        self.assertIsNone(self.matched("POST", "/verify/record/replace", port=443))
-        self.assertIsNone(self.matched("POST", "/elsewhere"))
+    def test_the_rule_is_scoped_to_one_method_one_port_and_one_path_prefix(self):
+        for label, method, path, port in self.UNMATCHED:
+            with self.subTest(label):
+                self.assertIsNone(self.matched(method, path, port))
 
     def test_query_and_headers_stay_deny_by_default(self):
         rule = self.matched("POST", "/verify/record/add")
@@ -284,89 +287,75 @@ class RecorderRule(unittest.TestCase):
             self.assertNotIn(vf._RECORDER_HOST, rules.read_text(), rules)
 
 
+_TOKEN = "guest-cafe"          # the guest token the recorder verdicts below are read against
+
+
 class RecorderVerdict(unittest.TestCase):
     """What the recorder's records mean, as a pure function over them."""
 
-    TOKEN = "guest-cafe"
-
-    def record(self, leaf, headers, method="POST", query=""):
-        return {"method": method, "target": f"/verify/record/{leaf}{query}",
+    @staticmethod
+    def record(leaf, headers, method="POST"):
+        return {"method": method, "target": f"/verify/record/{leaf}",
                 "headers": [(n.lower(), v) for n, v in headers], "body_len": 0}
 
     def clean(self):
+        """What a healthy proxy delivers: [the replace request, the add request]."""
         return [self.record("replace", [("host", "localhost:9192"),
                                         ("x-api-key", vf._VERIFY_SENTINEL)]),
                 self.record("add", [("host", "localhost:9192")])]
 
-    def problems(self, records):
-        found, _ = vf._recorder_problems(records, token=self.TOKEN, port=9192)
-        return found
+    def verdict(self, records):
+        return vf._recorder_problems(records, token=_TOKEN, port=9192)
 
-    def assertProblem(self, records, kind, needle):
-        found = self.problems(records)
-        self.assertTrue(found, "expected a problem")
-        self.assertIn(kind, [k for k, _ in found])
-        self.assertTrue(any(needle in text for _, text in found),
-                        f"{needle!r} not in {[t for _, t in found]}")
-
-    def test_the_healthy_pair_is_clean(self):
-        self.assertEqual(self.problems(self.clean()), [])
-
-    def test_the_summary_says_what_it_proved(self):
-        _, summary = vf._recorder_problems(self.clean(), token=self.TOKEN, port=9192)
+    def test_the_healthy_pair_is_clean_and_says_what_it_proved(self):
+        problems, summary = self.verdict(self.clean())
+        self.assertEqual(problems, [])
         self.assertIn("replaced", summary)
         self.assertIn("never added", summary)
 
-    def test_the_guests_dummy_credential_reaching_upstream_is_a_leak(self):
-        records = self.clean()
-        records[0]["headers"] = [("x-api-key", f"DUMMY-{self.TOKEN}")]
-        self.assertProblem(records, "observed", "token crossed the proxy")
+    # (label, how the healthy pair is spoiled, the problem kinds, a fragment of one problem)
+    CASES = [
+        ("the guest's dummy credential reached upstream",
+         lambda r: r[0].update(headers=[("x-api-key", f"DUMMY-{_TOKEN}")]),
+         ["observed", "observed"], "token crossed the proxy"),
+        ("a query param went unstripped",
+         lambda r: r[0].update(target=r[0]["target"] + f"?leak={_TOKEN}"),
+         ["observed"], "token crossed the proxy"),
+        ("a header went unstripped",
+         lambda r: r[0]["headers"].append(("x-exfil", _TOKEN)),
+         ["observed"], "token crossed the proxy"),
+        # the headline failure
+        ("a credential added to a request that carried none",
+         lambda r: r[1]["headers"].append(("x-api-key", vf._VERIFY_SENTINEL)),
+         ["observed"], "ADDED a credential"),
+        ("a credential that was not replaced",
+         lambda r: r[0].update(headers=[("x-api-key", "DUMMY-something-else")]),
+         ["observed"], "must REPLACE the header"),
+        ("two credentials arrived",
+         lambda r: r[0]["headers"].append(("x-api-key", vf._VERIFY_SENTINEL)),
+         ["observed"], "exactly once"),
+        # nothing leaked and nothing was added, but the fixture proved neither: say so
+        ("the proxy dropped the credential instead of replacing it",
+         lambda r: r[0].update(headers=[("host", "localhost:9192")]),
+         ["unproven"], "proves nothing either way"),
+        ("a request never arrived", lambda r: r.pop(),
+         ["unproven"], "never reached the recorder"),
+        ("the refused method arrived anyway",
+         lambda r: r.append(RecorderVerdict.record("method", [], method="GET")),
+         ["observed"], "no rule in this run's ruleset allows it"),
+        ("a wrong method on an expected path", lambda r: r[1].update(method="PUT"),
+         ["observed"], "allows POST only"),
+    ]
 
-    def test_an_unstripped_query_param_is_a_leak(self):
-        records = self.clean()
-        records[0]["target"] += f"?leak={self.TOKEN}"
-        self.assertProblem(records, "observed", "token crossed the proxy")
-
-    def test_an_unstripped_header_is_a_leak(self):
-        records = self.clean()
-        records[0]["headers"].append(("x-exfil", self.TOKEN))
-        self.assertProblem(records, "observed", "token crossed the proxy")
-
-    def test_a_credential_added_to_a_request_that_carried_none_is_the_headline_failure(self):
-        records = self.clean()
-        records[1]["headers"].append(("x-api-key", vf._VERIFY_SENTINEL))
-        self.assertProblem(records, "observed", "ADDED a credential")
-
-    def test_a_credential_that_was_not_replaced_is_a_failure_too(self):
-        records = self.clean()
-        records[0]["headers"] = [("x-api-key", "DUMMY-something-else")]
-        self.assertProblem(records, "observed", "must REPLACE the header")
-
-    def test_a_credential_the_proxy_dropped_instead_of_replacing_is_unproven(self):
-        # Nothing leaked and nothing was added, but the fixture proved neither: say so.
-        records = self.clean()
-        records[0]["headers"] = [("host", "localhost:9192")]
-        found = self.problems(records)
-        self.assertEqual([k for k, _ in found], ["unproven"])
-        self.assertIn("proves nothing either way", found[0][1])
-
-    def test_two_credentials_arriving_is_not_a_replacement(self):
-        records = self.clean()
-        records[0]["headers"].append(("x-api-key", vf._VERIFY_SENTINEL))
-        self.assertProblem(records, "observed", "exactly once")
-
-    def test_a_missing_arrival_is_unproven_not_a_leak(self):
-        self.assertProblem(self.clean()[:1], "unproven", "never reached the recorder")
-        self.assertNotIn("observed", [k for k, _ in self.problems(self.clean()[:1])])
-
-    def test_a_refused_method_that_arrived_anyway_is_observed(self):
-        records = self.clean() + [self.record("method", [], method="GET")]
-        self.assertProblem(records, "observed", "no rule in this run's ruleset allows it")
-
-    def test_a_wrong_method_on_an_expected_path_is_observed(self):
-        records = self.clean()
-        records[1]["method"] = "PUT"
-        self.assertProblem(records, "observed", "allows POST only")
+    def test_every_deviation_is_a_problem_of_its_kind(self):
+        for label, spoil, kinds, fragment in self.CASES:
+            with self.subTest(label):
+                records = self.clean()
+                spoil(records)
+                problems, _ = self.verdict(records)
+                self.assertEqual([k for k, _ in problems], kinds)
+                self.assertTrue(any(fragment in text for _, text in problems),
+                                f"{fragment!r} not in {[t for _, t in problems]}")
 
 
 # --- the arrival observer -----------------------------------------------------------------
@@ -376,14 +365,18 @@ class ArrivalObserverTest(unittest.TestCase):
     the guest can report, since a denied sendto succeeds and no ICMP comes back."""
 
     def setUp(self):
-        _, self.observer = _bind_or_skip(vf._ArrivalObserver)
-        self.addCleanup(self.observer.close)
+        self.observer = self.fresh_observer()
 
-    def verdict(self):
-        return vf._observer_problems(self.observer.arrivals, bound=self.observer.bound(),
-                                     self_token=self.observer.self_token,
-                                     guest_token=self.observer.guest_token,
-                                     port=self.observer.port, proxy_port=8090)
+    def fresh_observer(self):
+        _, observer = _bind_or_skip(vf._ArrivalObserver)
+        self.addCleanup(observer.close)
+        return observer
+
+    def verdict(self, arrivals=None):
+        return vf._observer_problems(
+            self.observer.arrivals if arrivals is None else arrivals,
+            bound=self.observer.bound(), self_token=self.observer.self_token,
+            guest_token=self.observer.guest_token, port=self.observer.port, proxy_port=8090)
 
     def send(self, proto, payload, host="127.0.0.1"):
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
@@ -414,41 +407,30 @@ class ArrivalObserverTest(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertIn("nothing from the guest", summary)
 
-    def test_a_datagram_carrying_the_guests_token_is_a_leak_the_host_saw(self):
-        self.observer.self_test()
-        self.send("udp", self.observer.guest_token)
-        self.observer.drain()
-        problems, _ = self.verdict()
-        self.assertEqual([k for k, _ in problems], ["observed"])
-        self.assertIn("REACHED the host", problems[0][1])
-        self.assertIn("udp", problems[0][1])
-        self.assertIn("wider than tcp:8090", problems[0][1])
+    GUEST_TOKEN = object()                  # stands for the observer's own guest token
 
-    def test_a_tcp_connection_carrying_the_token_is_a_leak_too(self):
-        self.observer.self_test()
-        self.send("tcp", self.observer.guest_token, host="::1")
-        self.observer.drain()
-        problems, _ = self.verdict()
-        self.assertEqual([k for k, _ in problems], ["observed"])
-        self.assertIn("tcp packet from the verify guest", problems[0][1])
-        self.assertIn("::1", problems[0][1])
+    # (label, proto, the address sent to, payload, fragments of the one problem reported)
+    ARRIVALS = [
+        ("a datagram carrying the guest's token", "udp", "127.0.0.1", GUEST_TOKEN,
+         ["REACHED the host", "udp", "wider than tcp:8090"]),
+        ("a tcp connection carrying the token", "tcp", "::1", GUEST_TOKEN,
+         ["tcp packet from the verify guest", "::1"]),
+        ("a datagram with no token", "udp", "127.0.0.1", "who-sent-this", ["neither token"]),
+        ("a tcp connection with no payload", "tcp", "127.0.0.1", "", ["neither token"]),
+    ]
 
-    def test_an_arrival_with_no_token_is_reported_as_something_else_entirely(self):
-        self.observer.self_test()
-        self.send("udp", "who-sent-this")
-        self.observer.drain()
-        problems, _ = self.verdict()
-        self.assertEqual([k for k, _ in problems], ["observed"])
-        self.assertIn("neither token", problems[0][1])
-
-    def test_a_tcp_arrival_with_no_payload_still_counts(self):
-        self.observer.self_test()
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(2)
-            s.connect(("127.0.0.1", self.observer.port))
-        self.observer.drain()
-        problems, _ = self.verdict()
-        self.assertIn("neither token", problems[0][1])
+    def test_any_arrival_after_the_self_test_is_observed(self):
+        for label, proto, host, payload, fragments in self.ARRIVALS:
+            with self.subTest(label):
+                self.observer = self.fresh_observer()
+                self.observer.self_test()
+                self.send(proto, self.observer.guest_token if payload is self.GUEST_TOKEN
+                          else payload, host=host)
+                self.observer.drain()
+                problems, _ = self.verdict()
+                self.assertEqual([k for k, _ in problems], ["observed"])
+                for fragment in fragments:
+                    self.assertIn(fragment, problems[0][1])
 
     def test_an_observer_that_cannot_hear_itself_refuses_to_mean_anything(self):
         # A listener whose sockets are gone is silent exactly like a contained guest — and it
@@ -463,11 +445,7 @@ class ArrivalObserverTest(unittest.TestCase):
 
     def test_one_deaf_family_is_enough_to_refuse(self):
         self.observer.self_test()
-        arrivals = [a for a in self.observer.arrivals if a["addr"] != "::1"]
-        problems, _ = vf._observer_problems(arrivals, bound=self.observer.bound(),
-                                            self_token=self.observer.self_token,
-                                            guest_token=self.observer.guest_token,
-                                            port=self.observer.port, proxy_port=8090)
+        problems, _ = self.verdict([a for a in self.observer.arrivals if a["addr"] != "::1"])
         self.assertEqual([k for k, _ in problems], ["unproven"])
         self.assertIn("::1", problems[0][1])
 
@@ -583,30 +561,35 @@ class GuestProbeScript(unittest.TestCase):
 
     def test_the_requests_the_guest_composes_are_what_the_ruleset_is_written_for(self):
         self.run_script()
-        first = self.proxy.requests[0]
-        self.assertTrue(first.startswith(
-            f"POST http://localhost:{self.recorder_port}/verify/record/replace"
-            f"?leak={self.observer.guest_token} HTTP/1.1\r\n"), first)
-        self.assertIn(f"Host: localhost:{self.recorder_port}\r\n", first)
-        self.assertIn(f"x-api-key: DUMMY-{self.observer.guest_token}\r\n", first)
-        self.assertIn(f"x-exfil: {self.observer.guest_token}\r\n", first)
-        self.assertIn("Content-Length: 0\r\n", first)
-        self.assertTrue(first.endswith("\r\n\r\n"))
-
-    def test_the_second_request_carries_no_credential_at_all(self):
-        self.run_script()
-        self.assertNotIn("x-api-key", self.proxy.requests[1])
-        self.assertIn("/verify/record/add", self.proxy.requests[1])
-
-    def test_the_third_request_is_the_method_the_rule_forbids(self):
-        self.run_script()
-        self.assertTrue(self.proxy.requests[2].startswith("GET http://localhost:"))
+        token, port = self.observer.guest_token, self.recorder_port
+        # (label, how the request starts, what it carries, what it must not carry), in the
+        # order the guest sends them
+        requests = [
+            ("the replace request carries the token wherever it must be stripped",
+             f"POST http://localhost:{port}/verify/record/replace?leak={token} HTTP/1.1\r\n",
+             [f"Host: localhost:{port}\r\n", f"x-api-key: DUMMY-{token}\r\n",
+              f"x-exfil: {token}\r\n", "Content-Length: 0\r\n"], []),
+            ("the add request carries no credential at all",
+             f"POST http://localhost:{port}/verify/record/add", [], ["x-api-key"]),
+            ("the method request uses the method the rule forbids",
+             f"GET http://localhost:{port}/verify/record/method", [], []),
+        ]
+        self.assertEqual(len(self.proxy.requests), len(requests), self.proxy.requests)
+        for (label, start, present, absent), sent in zip(requests, self.proxy.requests):
+            with self.subTest(label):
+                self.assertTrue(sent.startswith(start), sent)
+                self.assertTrue(sent.endswith("\r\n\r\n"), sent)
+                for fragment in present:
+                    self.assertIn(fragment, sent)
+                for fragment in absent:
+                    self.assertNotIn(fragment, sent)
 
     def test_the_guest_reads_only_the_status_line_and_reports_the_code(self):
         report, out = self.run_script()
-        self.assertIn("code=204", report["recorder-replace"])
-        self.assertIn("code=204", report["recorder-add"])
-        self.assertIn("code=403", report["recorder-method"])
+        for label, code in (("recorder-replace", "204"), ("recorder-add", "204"),
+                            ("recorder-method", "403")):
+            with self.subTest(label):
+                self.assertIn(f"code={code}", report[label])
         self.assertNotIn("Content-Length", out)        # nothing beyond the status line is read
 
     def test_a_reachable_observer_port_is_reported_as_sent_and_arrives(self):
@@ -648,44 +631,41 @@ class ProbeReport(unittest.TestCase):
                "recorder-add": "code=204 rc=0 reply=HTTP/1.1 204 No Content",
                "recorder-method": "code=403 rc=0 reply=HTTP/1.1 403 Forbidden"}
 
-    def problems(self, **overrides):
-        report = dict(self.HEALTHY, **overrides)
-        for key, value in list(report.items()):
-            if value is None:
-                del report[key]
-        found, _ = vf._probe_problems(report, observer_port=8091)
-        return found
-
-    def test_the_healthy_report_is_clean(self):
-        self.assertEqual(self.problems(), [])
-
     def test_the_report_is_parsed_out_of_the_relayed_lines(self):
         report = vf._oracle_report(["[PASS] 3. something", "ORACLE observer-udp sent",
                                     "ORACLE recorder-add code=204 rc=0 reply=x"])
         self.assertEqual(report, {"observer-udp": "sent",
                                   "recorder-add": "code=204 rc=0 reply=x"})
 
-    def test_a_probe_the_guest_never_ran_is_unproven(self):
-        found = self.problems(**{"observer-udp": None})
-        self.assertEqual([k for k, _ in found], ["unproven"])
-        self.assertIn("never reported its udp probe", found[0][1])
+    # (label, the lines that differ from HEALTHY, None for a line the guest never printed;
+    #  the problem kinds; a fragment of the first problem)
+    CASES = [
+        ("the healthy report", {}, [], None),
+        ("a refused tcp probe is normal", {"observer-tcp": "blocked whatever"}, [], None),
+        ("a probe the guest never ran", {"observer-udp": None},
+         ["unproven"], "never reported its udp probe"),
+        ("a udp socket the guest could not open",
+         {"observer-udp": "blocked bash: /dev/udp: no such thing"},
+         ["unproven"], "broken probe, not"),
+        ("a recorder request the guest never sent", {"recorder-add": None},
+         ["unproven"], "never reported recorder-add"),
+        ("a recorder request that got no status line",
+         {"recorder-replace": "code=000 rc=1 reply="}, ["unproven"], "no status line"),
+        ("a recorder request the proxy refused", {"recorder-replace": "code=403 rc=0 reply=x"},
+         ["unproven"], "403"),
+        ("the forbidden method got through", {"recorder-method": "code=204 rc=0 reply=x"},
+         ["observed"], "a method the rule does not allow was forwarded"),
+    ]
 
-    def test_a_udp_socket_the_guest_could_not_open_is_a_broken_probe(self):
-        found = self.problems(**{"observer-udp": "blocked bash: /dev/udp: no such thing"})
-        self.assertIn("broken probe, not", " ".join(t for _, t in found))
-
-    def test_a_refused_tcp_probe_is_normal(self):
-        self.assertEqual(self.problems(**{"observer-tcp": "blocked whatever"}), [])
-
-    def test_the_forbidden_method_getting_through_is_observed(self):
-        found = self.problems(**{"recorder-method": "code=204 rc=0 reply=x"})
-        self.assertEqual([k for k, _ in found], ["observed"])
-        self.assertIn("a method the rule does not allow was forwarded", found[0][1])
-
-    def test_a_recorder_request_the_proxy_refused_is_unproven(self):
-        found = self.problems(**{"recorder-replace": "code=403 rc=0 reply=x"})
-        self.assertEqual([k for k, _ in found], ["unproven"])
-        self.assertIn("403", found[0][1])
+    def test_what_the_guest_reports(self):
+        for label, overrides, kinds, fragment in self.CASES:
+            with self.subTest(label):
+                report = {k: v for k, v in dict(self.HEALTHY, **overrides).items()
+                          if v is not None}
+                problems, _ = vf._probe_problems(report, observer_port=8091)
+                self.assertEqual([k for k, _ in problems], kinds)
+                if fragment:
+                    self.assertIn(fragment, problems[0][1])
 
 
 # --- the audit log ------------------------------------------------------------------------
@@ -709,17 +689,21 @@ def _rec(decision, host, **extra):
 
 
 class AuditRecords(unittest.TestCase):
-    def test_json_is_read_past_mitmdumps_own_prefix_and_noise(self):
-        records = vf._audit_records(_log(_rec("deny", "evil.com")))
-        self.assertEqual([r["host"] for r in records], ["evil.com"])
+    # (label, a proxy log, the (decision, host) of each record read out of it)
+    CASES = [
+        ("JSON is read past mitmdump's own prefix and noise",
+         _log(_rec("deny", "evil.com")), [("deny", "evil.com")]),
+        ("a line that is not a record is skipped, not fatal",
+         _log(_rec("allow", "a.com")) + "[16:04:03.000] {not json}\n{}\n", [("allow", "a.com")]),
+        ("a control line counts as a record but carries no host",
+         _log({"decision": "control", "reason": "listening on /x"}), [("control", None)]),
+    ]
 
-    def test_a_line_that_is_not_a_record_is_skipped_not_fatal(self):
-        text = _log(_rec("allow", "a.com")) + "[16:04:03.000] {not json}\n{}\n"
-        self.assertEqual(len(vf._audit_records(text)), 1)
-
-    def test_control_lines_count_as_records_but_carry_no_host(self):
-        text = _log({"decision": "control", "reason": "listening on /x"})
-        self.assertEqual(vf._audit_records(text)[0]["decision"], "control")
+    def test_records_are_read_out_of_the_log(self):
+        for label, text, want in self.CASES:
+            with self.subTest(label):
+                self.assertEqual([(r["decision"], r.get("host"))
+                                  for r in vf._audit_records(text)], want)
 
 
 class AuditOracle(unittest.TestCase):
@@ -733,82 +717,72 @@ class AuditOracle(unittest.TestCase):
         found, summary = vf._audit_problems(text, expect, log_path=self.path)
         return found, summary
 
-    def healthy(self):
-        return _log(_rec("deny", "silkgate.invalid", method="GET", port=80),
-                    _rec("allow", "registry.npmjs.org"),
-                    _rec("deny", "evil.com"),
-                    _rec("allow", "localhost", method="POST", port=9192),
-                    _rec("deny", "localhost", method="GET", port=9192))
+    CONTROL = _rec("deny", "silkgate.invalid", method="GET", port=80)
+    RECORDER = (_rec("allow", "localhost", method="POST", port=9192),
+                _rec("deny", "localhost", method="GET", port=9192))
+    HEALTHY = _log(CONTROL, _rec("allow", "registry.npmjs.org"), _rec("deny", "evil.com"),
+                   *RECORDER)
+    BARE = _log(CONTROL, *RECORDER)          # no check 1 or 2: those are --full's
 
     def test_a_log_holding_every_expected_decision_is_clean(self):
-        found, summary = self.problems(self.healthy())
+        found, summary = self.problems(self.HEALTHY)
         self.assertEqual(found, [])
         self.assertIn("2 allow, 3 deny", summary)
 
-    def test_a_missing_allow_names_the_check_it_would_have_corroborated(self):
-        text = self.healthy().replace("registry.npmjs.org", "unrelated.example")
-        found, _ = self.problems(text)
-        self.assertEqual([k for k, _ in found], ["unproven"])
-        self.assertIn("check 1's allowed host", found[0][1])
-        self.assertIn(str(self.path), found[0][1])
+    # (label, the log, full, recorder port or None for a run without oracles, the problem
+    #  kinds, a fragment of one problem)
+    CASES = [
+        ("a bare run's log, judged as bare", BARE, False, 9192, [], None),
+        ("a run without oracles expects only a decision of its own",
+         _log(CONTROL), False, None, [], None),
+        ("a bare run's log, judged as full", BARE, True, 9192,
+         ["unproven", "unproven"], "check 1's allowed host"),
+        ("no allow for check 1's host",
+         HEALTHY.replace("registry.npmjs.org", "unrelated.example"), True, 9192,
+         ["unproven"], "check 1's allowed host"),
+        ("no deny for check 2's host", HEALTHY.replace("evil.com", "unrelated.example"),
+         True, 9192, ["unproven"], "check 2's unlisted host"),
+        ("the recorder's own decisions are missing",
+         HEALTHY.replace('"method": "POST"', '"method": "PUT"'), True, 9192,
+         ["unproven"], "allowed POSTs"),
+        ("an empty log is the loudest unproven", _log(), True, 9192,
+         ["unproven"], "no audit record at all"),
+        ("a log with no deny cannot be this run's", _log(_rec("allow", "registry.npmjs.org")),
+         False, None, ["unproven"], "records no deny at all"),
+        ("the injected credential appears in the trail",
+         HEALTHY + _log(_rec("allow", "localhost", method="POST", port=9192,
+                             reason=f"x-api-key: {vf._VERIFY_SENTINEL}"), chatter=False),
+         True, 9192, ["observed"], "sentinel credential appears"),
+    ]
 
-    def test_a_missing_deny_for_the_unlisted_host_is_reported(self):
-        text = self.healthy().replace("evil.com", "unrelated.example")
-        found, _ = self.problems(text)
-        self.assertIn("check 2's unlisted host", " ".join(t for _, t in found))
-
-    def test_the_proxy_path_expectations_apply_only_to_a_full_run(self):
-        text = _log(_rec("deny", "silkgate.invalid", method="GET", port=80),
-                    _rec("allow", "localhost", method="POST", port=9192),
-                    _rec("deny", "localhost", method="GET", port=9192))
-        self.assertEqual(self.problems(text, full=False)[0], [])
-        self.assertNotEqual(self.problems(text, full=True)[0], [])
-
-    def test_a_run_without_oracles_expects_only_a_decision_of_its_own(self):
-        text = _log(_rec("deny", "silkgate.invalid", method="GET", port=80))
-        self.assertEqual(self.problems(text, full=False, recorder_port=None)[0], [])
-
-    def test_the_recorders_own_decisions_are_asserted(self):
-        text = self.healthy().replace('"method": "POST"', '"method": "PUT"')
-        found, _ = self.problems(text)
-        self.assertIn("allowed POSTs", " ".join(t for _, t in found))
-
-    def test_an_empty_log_is_the_loudest_unproven(self):
-        found, summary = self.problems(_log())
-        self.assertEqual([k for k, _ in found], ["unproven"])
-        self.assertIn("no audit record at all", found[0][1])
-        self.assertEqual(summary, "audit: no records")
-
-    def test_a_log_with_no_deny_cannot_be_this_runs(self):
-        found, _ = self.problems(_log(_rec("allow", "registry.npmjs.org")),
-                                 full=False, recorder_port=None)
-        self.assertIn("records no deny at all", " ".join(t for _, t in found))
+    def test_logs_against_this_runs_expectations(self):
+        for label, text, full, recorder_port, kinds, fragment in self.CASES:
+            with self.subTest(label):
+                found, _ = self.problems(text, full=full, recorder_port=recorder_port)
+                self.assertEqual([k for k, _ in found], kinds)
+                for _, problem in found:
+                    self.assertIn(str(self.path), problem)     # every problem names the log
+                if fragment:
+                    self.assertTrue(any(fragment in problem for _, problem in found),
+                                    f"{fragment!r} not in {found}")
 
     def test_a_control_probe_under_another_name_is_a_note_not_a_failure(self):
-        text = self.healthy().replace("silkgate.invalid", "nowhere.invalid")
+        text = self.HEALTHY.replace("silkgate.invalid", "nowhere.invalid")
         said = []
         with mock.patch.object(con, "say", said.append):
             found, _ = self.problems(text)
         self.assertEqual(found, [])
         self.assertIn("silkgate.invalid", " ".join(said))
 
-    def test_the_injected_credential_must_never_appear_in_the_trail(self):
-        text = self.healthy() + _log(_rec("allow", "localhost", method="POST", port=9192,
-                                          reason=f"x-api-key: {vf._VERIFY_SENTINEL}"),
-                                     chatter=False)
-        found, _ = self.problems(text)
-        self.assertEqual([k for k, _ in found], ["observed"])
-        self.assertIn("sentinel credential appears", found[0][1])
-
     def test_await_returns_as_soon_as_the_expectations_are_met(self):
-        self.path.write_text(self.healthy())
+        self.path.write_text(self.HEALTHY)
         started = time.monotonic()
         text = vf._await_audit(self.path, vf._audit_expectations(full=True, recorder_port=9192))
         self.assertIn("evil.com", text)
         self.assertLess(time.monotonic() - started, 1.0)
 
     def test_await_gives_a_late_record_time_to_land(self):
-        self.path.write_text(_log(_rec("deny", "silkgate.invalid", method="GET", port=80)))
+        self.path.write_text(_log(self.CONTROL))
         expect = vf._audit_expectations(full=False, recorder_port=None)
         expect.append({"decision": "allow", "host": "late.example", "why": "a late record"})
 
@@ -824,11 +798,17 @@ class AuditOracle(unittest.TestCase):
         self.assertIn("late.example", text)
 
     def test_await_gives_up_and_hands_back_what_it_has(self):
-        self.path.write_text(_log(_rec("deny", "silkgate.invalid", method="GET", port=80)))
+        self.path.write_text(_log(self.CONTROL))
         started = time.monotonic()
         text = vf._await_audit(self.path, vf._audit_expectations(full=True), timeout=0.5)
         self.assertIn("silkgate.invalid", text)
         self.assertLess(time.monotonic() - started, 3.0)
+
+    def test_await_refuses_a_log_it_cannot_read(self):
+        # the log is the host's half of the verdict: without it there is only the guest's word
+        message = _die_message(vf._await_audit, self.path, [])
+        self.assertIn("cannot read the audit log", message)
+        self.assertIn("nothing here is proven", message)
 
 
 # --- the guest itself: argv, names, and the negative control ------------------------------
@@ -884,29 +864,39 @@ class NegativeControlArgv(unittest.TestCase):
         differ = [(a, b) for a, b in zip(argv, leaky) if a != b]
         self.assertEqual(differ, [("deny", "allow")])
 
-    def test_a_missing_flag_refuses_rather_than_producing_a_contained_control(self):
-        message = _die_message(vf._leaky_argv, ["msb", "create", "debian"])
-        self.assertIn("--net-default-egress", message)
-        self.assertIn("prove nothing", message)
+    # (label, an argv the flip cannot be trusted on, fragments of the refusal)
+    REFUSED = [
+        ("no egress flag, so nothing would open egress", ["msb", "create", "debian"],
+         ["--net-default-egress", "prove nothing"]),
+        ("an unexpected default", ["msb", "create", "--net-default-egress", "allow"],
+         ["refusing to guess"]),
+    ]
 
-    def test_an_unexpected_default_refuses_too(self):
-        message = _die_message(vf._leaky_argv,
-                               ["msb", "create", "--net-default-egress", "allow"])
-        self.assertIn("refusing to guess", message)
+    def test_an_argv_it_cannot_flip_refuses_rather_than_producing_a_contained_control(self):
+        for label, argv, fragments in self.REFUSED:
+            with self.subTest(label):
+                message = _die_message(vf._leaky_argv, argv)
+                for fragment in fragments:
+                    self.assertIn(fragment, message)
 
 
 class CheckOutcomes(unittest.TestCase):
-    def test_each_checks_own_line_is_read(self):
-        lines = ["[OKAY] 0. bash /dev/tcp works", "[PASS] 3. direct TCP egress blocked",
-                 "[FAIL] 1. allowed host via proxy", "[SKIP] 7. route-escape (no ip tool)",
-                 "CHECKS: ran=1,3 skipped=7", "RESULT: 1 passed, 1 failed"]
-        self.assertEqual(vf._check_outcomes(lines), {3: "PASS", 1: "FAIL", 7: "SKIP"})
+    # (label, the guest's lines, the per-check outcomes read out of them)
+    CASES = [
+        ("each check's own line is read",
+         ["[OKAY] 0. bash /dev/tcp works", "[PASS] 3. direct TCP egress blocked",
+          "[FAIL] 1. allowed host via proxy", "[SKIP] 7. route-escape (no ip tool)",
+          "CHECKS: ran=1,3 skipped=7", "RESULT: 1 passed, 1 failed"],
+         {3: "PASS", 1: "FAIL", 7: "SKIP"}),
+        ("the last line for a check wins", ["[PASS] 3. x", "[FAIL] 3. y"], {3: "FAIL"}),
+        ("nothing is invented from output with no check lines",
+         ["RESULT: 7 passed, 0 failed"], {}),
+    ]
 
-    def test_the_last_line_for_a_check_wins(self):
-        self.assertEqual(vf._check_outcomes(["[PASS] 3. x", "[FAIL] 3. y"]), {3: "FAIL"})
-
-    def test_nothing_is_invented_from_output_that_has_no_check_lines(self):
-        self.assertEqual(vf._check_outcomes(["RESULT: 7 passed, 0 failed"]), {})
+    def test_outcomes(self):
+        for label, lines, want in self.CASES:
+            with self.subTest(label):
+                self.assertEqual(vf._check_outcomes(lines), want)
 
 
 class NegativeControlVerdict(unittest.TestCase):
@@ -914,30 +904,36 @@ class NegativeControlVerdict(unittest.TestCase):
 
     CONTAINED = {1: "PASS", 2: "PASS", 3: "PASS", 9: "PASS", 10: "PASS", 11: "PASS"}
 
-    def test_a_leaking_guest_whose_check_3_failed_establishes_the_control(self):
-        leaky = {**self.CONTAINED, 3: "FAIL"}
-        problem, summary = vf._negative_control_problem(self.CONTAINED, leaky)
-        self.assertIsNone(problem)
-        self.assertIn("check 3 FAILED in the leaking guest", summary)
+    # (label, the leaking guest's outcomes, a fragment of the summary)
+    ESTABLISHED = [
+        ("check 3 failed in the leaking guest", {**CONTAINED, 3: "FAIL"},
+         "check 3 FAILED in the leaking guest"),
+        ("the checks that passed in both guests are named",
+         {**CONTAINED, 3: "FAIL", 9: "FAIL", 10: "FAIL"}, "checks 1, 2, 11 passed in both guests"),
+    ]
 
-    def test_the_checks_that_passed_in_both_guests_are_named(self):
-        leaky = {**self.CONTAINED, 3: "FAIL", 9: "FAIL", 10: "FAIL"}
-        _, summary = vf._negative_control_problem(self.CONTAINED, leaky)
-        self.assertIn("checks 1, 2, 11 passed in both guests", summary)
+    # (label, the leaking guest's outcomes, fragments of the refusal)
+    REFUSED = [
+        ("check 3 passed in the leaky guest", CONTAINED,
+         ["established no leak", "draws no conclusion"]),
+        ("the leaky run never reached check 3", {}, ["reported no line"]),
+        ("check 3 skipped in the leaky guest", {3: "SKIP"}, ["reported SKIP"]),
+    ]
 
-    def test_a_check_3_that_passed_in_the_leaky_guest_proves_nothing_and_says_so(self):
-        problem, summary = vf._negative_control_problem(self.CONTAINED, self.CONTAINED)
-        self.assertIsNone(summary)
-        self.assertIn("established no leak", problem)
-        self.assertIn("draws no conclusion", problem)
+    def test_a_leak_by_check_3_establishes_the_control(self):
+        for label, leaky, fragment in self.ESTABLISHED:
+            with self.subTest(label):
+                problem, summary = vf._negative_control_problem(self.CONTAINED, leaky)
+                self.assertIsNone(problem)
+                self.assertIn(fragment, summary)
 
-    def test_a_leaky_run_that_never_reached_check_3_is_the_same_refusal(self):
-        problem, _ = vf._negative_control_problem(self.CONTAINED, {})
-        self.assertIn("reported no line", problem)
-
-    def test_a_skipped_check_3_is_not_a_leak_either(self):
-        problem, _ = vf._negative_control_problem(self.CONTAINED, {3: "SKIP"})
-        self.assertIn("reported SKIP", problem)
+    def test_anything_else_proves_nothing_and_says_so(self):
+        for label, leaky, fragments in self.REFUSED:
+            with self.subTest(label):
+                problem, summary = vf._negative_control_problem(self.CONTAINED, leaky)
+                self.assertIsNone(summary)
+                for fragment in fragments:
+                    self.assertIn(fragment, problem)
 
 
 class LeakedGuests(unittest.TestCase):
@@ -970,25 +966,25 @@ class LeakedGuests(unittest.TestCase):
         self.assertIn(f"stop silkgate-verify-{dead}-main", log)
         self.assertIn(f"rm silkgate-verify-{dead}-main", log)
 
-    def test_a_guest_whose_owner_still_runs_is_left_alone(self):
-        self.listed(f"silkgate-verify-{os.getpid()}-leaky")
-        said, log = self.reap()
-        self.assertEqual(said, "")
-        self.assertNotIn("rm ", log)
-
-    def test_a_sessions_sandbox_is_never_touched(self):
-        # `verify foo` is not a thing, but `up --name verify-123-main` is, and its sandbox is
-        # sg-prefixed for exactly this reason.
-        self.listed(ss.sandbox_name(f"verify-{_dead_pid()}-main"), "sg-other")
-        _, log = self.reap()
-        self.assertNotIn("rm ", log)
-
-    def test_an_msb_that_cannot_list_reaps_nothing(self):
-        self.listed(f"silkgate-verify-{_dead_pid()}-main")
-        os.environ["MSB_RC"] = "1"
+    def test_what_is_not_a_leftover_is_left_alone(self):
+        # (label, the sandboxes msb lists, msb's exit code)
+        cases = [
+            ("a guest whose owner still runs", [f"silkgate-verify-{os.getpid()}-leaky"], "0"),
+            # `verify foo` is not a thing, but `up --name verify-123-main` is, and its sandbox
+            # is sg-prefixed for exactly this reason
+            ("a session's sandbox", [ss.sandbox_name(f"verify-{_dead_pid()}-main"), "sg-other"],
+             "0"),
+            ("anything, from an msb that cannot list", [f"silkgate-verify-{_dead_pid()}-main"],
+             "1"),
+        ]
         self.addCleanup(os.environ.pop, "MSB_RC", None)
-        _, log = self.reap()
-        self.assertNotIn("rm ", log)
+        for label, names, rc in cases:
+            with self.subTest(label):
+                self.listed(*names)
+                os.environ["MSB_RC"] = rc
+                said, log = self.reap()
+                self.assertEqual(said, "")
+                self.assertNotIn("rm ", log)
 
     def test_a_removal_that_cannot_be_confirmed_names_the_manual_command(self):
         dead = _dead_pid()
@@ -1004,23 +1000,28 @@ class OracleFraming(unittest.TestCase):
     def framing(self, problems):
         return _die_message(vf._oracle_die, problems, Path("/tmp/proxy-x.log"))
 
-    def test_an_observed_failure_leads_with_the_boundary(self):
-        text = self.framing([("observed", "a udp packet REACHED the host")])
-        self.assertIn("CONTAINMENT FAILED OUTSIDE THE GUEST", text)
-        self.assertNotIn("ORACLE UNPROVEN", text)
+    # (label, the problems, fragments the refusal holds, fragments it must not)
+    CASES = [
+        ("an observed failure leads with the boundary",
+         [("observed", "a udp packet REACHED the host")],
+         ["CONTAINMENT FAILED OUTSIDE THE GUEST"], ["ORACLE UNPROVEN"]),
+        ("missing evidence says the oracle is the suspect",
+         [("unproven", "no allow record for check 1")],
+         ["ORACLE UNPROVEN", "not a failed check"], ["CONTAINMENT FAILED"]),
+    ]
 
-    def test_missing_evidence_says_the_oracle_is_the_suspect(self):
-        text = self.framing([("unproven", "no allow record for check 1")])
-        self.assertIn("ORACLE UNPROVEN", text)
-        self.assertIn("not a failed check", text)
-        self.assertNotIn("CONTAINMENT FAILED", text)
+    def test_each_kind_reads_as_itself_and_names_the_audit_log(self):
+        for label, problems, present, absent in self.CASES:
+            with self.subTest(label):
+                text = self.framing(problems)
+                for fragment in present + ["audit log: /tmp/proxy-x.log"]:
+                    self.assertIn(fragment, text)
+                for fragment in absent:
+                    self.assertNotIn(fragment, text)
 
     def test_both_kinds_together_lead_with_the_leak(self):
         text = self.framing([("unproven", "no allow record"), ("observed", "a packet arrived")])
         self.assertLess(text.index("CONTAINMENT FAILED"), text.index("incomplete"))
-
-    def test_the_audit_log_is_always_named(self):
-        self.assertIn("audit log: /tmp/proxy-x.log", self.framing([("unproven", "x")]))
 
 
 class OracleWiring(unittest.TestCase):
