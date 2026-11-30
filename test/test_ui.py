@@ -916,14 +916,33 @@ class UiSessionDetailTest(UiServerTest):
             "the sha covers the bytes served")
         self.assertFalse(got["briefs"]["cafe1234"]["truncated"])
 
-    def test_symlinked_workspace_brief_is_not_followed(self):
+    # (label, how the guest plants <workspace>/BRIEF.md). None may answer as a brief.
+    PLANTED_BRIEFS = (
+        ("a symlink to a host file", lambda brief, secret: brief.symlink_to(secret)),
+        ("a FIFO no one writes", lambda brief, secret: os.mkfifo(brief)),
+        ("a directory", lambda brief, secret: brief.mkdir()),
+    )
+
+    def test_a_planted_workspace_brief_answers_nothing(self):
         secret = self.root / "secret.txt"
         secret.write_text("host secret\n")
-        self.write_session("s4", workspace=str(self.root / "ws"))
-        (self.root / "ws").mkdir()
-        (self.root / "ws" / "BRIEF.md").symlink_to(secret)
-        _, got = self.get_json("/api/session/s4")
-        self.assertEqual(got["briefs"], {})
+        for i, (label, plant) in enumerate(self.PLANTED_BRIEFS):
+            with self.subTest(label):
+                ws = self.root / f"ws{i}"
+                ws.mkdir()
+                plant(ws / "BRIEF.md", secret)
+                self.write_session(f"s4{i}", workspace=str(ws))
+                _, got = self.get_json(f"/api/session/s4{i}")
+                self.assertEqual(got["briefs"], {})
+
+    def test_the_read_itself_refuses_a_symlink(self):
+        # A guest can swap BRIEF.md for a symlink after any check, so the read must refuse
+        # it on its own.
+        secret = self.root / "secret.txt"
+        secret.write_text("host secret\n")
+        link = self.root / "BRIEF.md"
+        link.symlink_to(secret)
+        self.assertIsNone(UI._brief_entry(link, "workspace"))
 
     def test_briefs_are_capped_and_marked_truncated(self):
         sdir = self.write_session("s5")

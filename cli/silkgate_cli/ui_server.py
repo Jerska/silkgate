@@ -1,8 +1,10 @@
 """silkgate ui: a local web view over the sessions, their audit events, and their control."""
 import hashlib
 import json
+import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -239,10 +241,20 @@ def _resolve_ident(ident):
 
 
 def _brief_entry(path, source):
-    """One briefs-map entry read from `path`, or None where no file answers. Text is
-    capped at UI_BRIEF_MAX_BYTES and the sha256 covers the bytes served."""
+    """One briefs-map entry read from `path`, or None where no regular file answers. Text
+    is capped at UI_BRIEF_MAX_BYTES and the sha256 covers the bytes served.
+
+    The workspace brief is guest-writable, so the open itself refuses a symlink and the
+    open file must be regular: a check before the open could be raced by a swap. The
+    open doesn't block, so a FIFO planted there can't hang the server."""
     try:
-        with open(path, "rb") as f:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
             data = f.read(UI_BRIEF_MAX_BYTES + 1)
     except OSError:
         return None
@@ -278,11 +290,9 @@ def _session_briefs(meta, state, sdir):
         if entry:
             briefs["default"] = entry
     if not briefs and state == "live" and meta.get("workspace"):
-        path = Path(meta["workspace"]) / "BRIEF.md"
-        if not path.is_symlink() and path.is_file():
-            entry = _brief_entry(path, "workspace")
-            if entry:
-                briefs["workspace"] = entry
+        entry = _brief_entry(Path(meta["workspace"]) / "BRIEF.md", "workspace")
+        if entry:
+            briefs["workspace"] = entry
     return briefs
 
 
