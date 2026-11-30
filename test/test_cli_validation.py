@@ -1413,10 +1413,9 @@ class TestGitSessionFlags(GitRepoCase):
          "conflicts with --checkout"),
         *[(argv, "owns /workspace")
           for dst in ("/workspace", "/workspace/", "/workspace/sub", "/x/../workspace")
-          for argv in (["run", "--branch", "x", "-v", f"{{d}}:{dst}", "--", "true"],
-                       ["up", "--name", "col1", "--branch", "x", "-v", f"{{d}}:{dst}"])],
-        *[(["run", "--checkout", "-v", f"{{d}}:{dst}", "--", "true"], "owns /workspace")
-          for dst in ("/workspace", "/workspace/sub")],
+          for flag in (["--branch", "x"], ["--checkout"])
+          for argv in (["run", *flag, "-v", f"{{d}}:{dst}", "--", "true"],
+                       ["up", "--name", "col1", *flag, "-v", f"{{d}}:{dst}"])],
     ]
 
     def test_argv_refused(self):
