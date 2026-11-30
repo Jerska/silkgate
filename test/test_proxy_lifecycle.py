@@ -554,14 +554,41 @@ class _FakeToolsCase(unittest.TestCase):
         self.fail(f"a concurrent binder stole the probed port on all "
                   f"{_THEFT_ATTEMPTS} attempts; the last death:\n{thefts[-1]}")
 
-    def wipe_state(self):
-        """Reset the temp state dir between retry_port_theft attempts: a dead
-        attempt can leave a port claim, a session dir or a proxy.json that would
-        pin a retry to the very range the thief holds."""
+    def clear_sessions(self):
+        """An empty registry: no session dirs, no port claims. The proxy files stay."""
         shutil.rmtree(PATHS.SESSIONS_DIR, ignore_errors=True)
         PATHS.SESSIONS_DIR.mkdir()
+
+    def wipe_state(self):
+        """Reset the temp state dir between retry_port_theft attempts or table rows: a
+        dead attempt can leave a port claim, a session dir or a proxy.json that would
+        pin a retry to the very range the thief holds."""
+        self.clear_sessions()
         PATHS.PROXY_JSON.unlink(missing_ok=True)
         PATHS.PROXY_SOCK.unlink(missing_ok=True)
+
+    def assert_loopback_only(self, ports):
+        """The fake mitmdump just started listens on both loopbacks for every port, on
+        nothing else, with the raw-TCP fallback off."""
+        pairs = self._flag_pairs(json.loads(self.mitm_argv.read_text()))
+        self.assertIn(("--set", "rawtcp=false"), pairs,
+                      "raw-TCP fallback left on: an unparsable CONNECT becomes a tunnel")
+        modes = [m.split("@", 1)[1] for f, m in pairs if f == "--mode"]
+        # a bind beyond the two loopbacks would widen the exposure
+        self.assertEqual(sorted(modes),
+                         sorted(f"{addr}:{port}" for port in ports
+                                for addr in ("127.0.0.1", "::1")))
+        # Both families must actually accept, not merely appear in the argv: a guest
+        # resolves the host alias to its IPv6 address first, so a v4-only listener is
+        # reached by nothing that trusts getaddrinfo's ordering.
+        first = list(ports)[0]
+        for addr in ("127.0.0.1", "::1"):
+            with socket.create_connection((addr, first), timeout=2):
+                pass
+        lan = _lan_ip()
+        if lan:
+            with self.assertRaises(OSError, msg=f"port {first} reachable via LAN addr {lan}"):
+                socket.create_connection((lan, first), timeout=2).close()
 
     def squat(self, port, host="127.0.0.1"):
         """A live foreign listener on `port` — what an orphaned proxy looks like."""
@@ -614,35 +641,39 @@ class LifecycleTest(_FakeToolsCase):
                          f"port collision: {sorted(results)} — two sessions would share a "
                          "listener and one guest would run under the other's ruleset")
 
-    def test_pick_port_skips_inflight_claim(self):
-        """A claim whose maker is alive is another `up` mid-provision, not a free port."""
+    def test_pick_port_skips_every_port_a_guest_may_hold(self):
+        """A claim whose maker is alive is another `up` mid-provision. A claim whose maker
+        died with no session dir is a crash leftover, reaped. Once the session dir exists
+        the guest may be live, so only `down` frees the port."""
         stub = self.start_stub_sock()
-        proxy = self.proxy_meta(pid=stub.pid)
-        self.write_claim(8090, "other", os.getpid())
-        self.assertEqual(MITM.pick_port(proxy, "me"), 8091)
-
-    def test_pick_port_reaps_crashed_claim(self):
-        """A claim whose maker died with no session dir is a leftover, not a full pool."""
-        stub = self.start_stub_sock()
-        proxy = self.proxy_meta(pid=stub.pid)
-        self.write_claim(8090, "ghost", _dead_pid())
-        self.assertEqual(MITM.pick_port(proxy, "me"), 8090)
-
-    def test_pick_port_respects_session_of_dead_provisioner(self):
-        """Once the session dir exists the guest may be live: only `down` frees the port."""
-        stub = self.start_stub_sock()
-        proxy = self.proxy_meta(pid=stub.pid)
-        self.write_session("crashed", 8090)
-        self.write_claim(8090, "crashed", _dead_pid())
-        self.assertEqual(MITM.pick_port(proxy, "me"), 8091)
-
-    def test_pick_port_full_pool_dies(self):
-        stub = self.start_stub_sock()
-        proxy = self.proxy_meta(pid=stub.pid)
-        for i, port in enumerate(proxy["ports"]):
-            self.write_session(f"s{i}", port)
-        with self.assertRaises(SystemExit):
-            MITM.pick_port(proxy, "me")
+        full = [(f"s{i}", 8090 + i) for i in range(MITM.POOL_SIZE)]
+        # (label, sessions as (name, port; None for a dir with no readable meta.json),
+        #  claims as (port, name, maker alive), the port picked, or None for a refusal)
+        cases = [
+            ("in-flight claim", [], [(8090, "other", True)], 8091),
+            ("crash leftover is reaped", [], [(8090, "ghost", False)], 8090),
+            ("dead provisioner's session", [("crashed", 8090)], [(8090, "crashed", False)],
+             8091),
+            ("dead provisioner's metaless session dir", [("crashed", None)],
+             [(8090, "crashed", False)], 8091),
+            ("full pool", full, [], None),
+        ]
+        for label, sessions, claims, want in cases:
+            with self.subTest(label):
+                self.clear_sessions()
+                proxy = self.proxy_meta(pid=stub.pid)
+                for name, port in sessions:
+                    if port is None:
+                        SESSIONS.session_dir(name).mkdir()
+                    else:
+                        self.write_session(name, port)
+                for port, name, alive in claims:
+                    self.write_claim(port, name, os.getpid() if alive else _dead_pid())
+                if want is None:
+                    with mock.patch.object(CONSOLE, "say"), self.assertRaises(SystemExit):
+                        MITM.pick_port(proxy, "me")
+                else:
+                    self.assertEqual(MITM.pick_port(proxy, "me"), want)
 
     def test_pick_port_revives_proxy_stopped_under_it(self):
         """If a `down <last>` stops the proxy right after our ensure_proxy, picking a port
@@ -686,10 +717,7 @@ class LifecycleTest(_FakeToolsCase):
         _autoreap(sleeper.pid)
         meta = self.proxy_meta(pid=sleeper.pid)
         MITM.stop_proxy(meta)
-        try:
-            stub.wait(5)
-        except subprocess.TimeoutExpired:
-            pass
+        self._settle(stub)
         self.assertIsNotNone(stub.poll(),
                              "the process holding the control socket was not stopped")
         self.assertIsNone(sleeper.poll(), "the pid named by proxy.json was killed instead")
@@ -726,38 +754,92 @@ class LifecycleTest(_FakeToolsCase):
                          "a second proxy was started over the live one")
         self.assertIsNone(stub.poll())
 
-    # -- stop racing up -----------------------------------------------------------
-
-    def test_stop_proxy_defers_to_inflight_claim(self):
-        """A claimed port is a session being born, so stopping the proxy waits for it."""
+    def test_wait_control_sock_verifies_the_owner(self):
+        """Given a pid, the control-socket wait accepts only that process answering:
+        ports coming up says nothing about who owns the socket."""
         stub = self.start_stub_sock()
-        meta = self.proxy_meta(pid=stub.pid)
-        self.write_claim(8090, "starting", os.getpid())
-        MITM.stop_proxy(meta)
-        self.assertIsNone(stub.poll(), "proxy killed under a starting session")
-        self.assertTrue(PATHS.PROXY_JSON.exists(), "proxy.json cleared under a starting session")
+        MITM._wait_control_sock(2, stub.pid)      # the stub answering as itself: ready
+        msg = self.expect_die(MITM._wait_control_sock, 2, stub.pid + 1)
+        self.assertIn(str(stub.pid), msg)
 
-    def test_maybe_stop_proxy_leaves_proxy_for_inflight_claim(self):
-        stub = self.start_stub_sock()
-        self.proxy_meta(pid=stub.pid)
-        self.write_claim(8090, "starting", os.getpid())
-        LIFECYCLE._maybe_stop_proxy()
-        self.assertIsNone(stub.poll(), "proxy killed under a starting session")
+    # -- the proxy's lifetime follows the registry (#29) ---------------------------
 
-    def test_maybe_stop_proxy_stops_when_idle(self):
-        stub = self.start_stub_sock()
-        _autoreap(stub.pid)
-        self.proxy_meta(pid=stub.pid)
-        LIFECYCLE._maybe_stop_proxy()
-        stub.wait(5)
-        self.assertIsNotNone(stub.poll(), "idle proxy left running")
-        self.assertFalse(PATHS.PROXY_JSON.exists())
+    def test_proxy_lifetime_follows_the_registry(self):
+        """Every path that may stop the proxy stops it exactly when no session and no
+        in-flight claim needs it. #29: a `run` that found the proxy already up never offers
+        to stop it, so the stop belongs to the teardown itself, which every
+        session-removing path reaches. A claim is a session being born, so `down <last>`
+        racing an `up` defers to it."""
+        actions = {
+            "stop_proxy": lambda sessions: MITM.stop_proxy(MITM.read_proxy()),
+            "_maybe_stop_proxy": lambda sessions: LIFECYCLE._maybe_stop_proxy(),
+            "teardown": lambda sessions: LIFECYCLE._teardown_session(
+                SESSIONS.read_meta(sessions[0])),
+        }
+        # (label, what runs, sessions, in-flight claims, whether the proxy survives).
+        # Each session holds its own live claim, as a provisioned one does; a teardown
+        # removes the first session.
+        cases = [
+            ("stop_proxy defers to a claim", "stop_proxy", [], ["starting"], True),
+            ("_maybe_stop_proxy stops when idle", "_maybe_stop_proxy", [], [], False),
+            ("_maybe_stop_proxy defers to a claim", "_maybe_stop_proxy", [], ["starting"],
+             True),
+            ("teardown of the last session stops it", "teardown", ["last"], [], False),
+            ("teardown keeps it for another session", "teardown", ["going", "staying"], [],
+             True),
+            ("teardown keeps it for a claim", "teardown", ["going"], ["starting"], True),
+        ]
+        for label, action, sessions, claims, survives in cases:
+            with self.subTest(label):
+                self.clear_sessions()
+                stub = self.start_stub_sock()
+                _autoreap(stub.pid)
+                self.proxy_meta(pid=stub.pid)
+                for i, name in enumerate(sessions):
+                    self.write_session(name, 8090 + i)
+                    self.write_claim(8090 + i, name, os.getpid())
+                for i, name in enumerate(claims, start=len(sessions)):
+                    self.write_claim(8090 + i, name, os.getpid())
+                actions[action](sessions)
+                if survives:
+                    self.assertIsNone(stub.poll(), "proxy stopped while it was still needed")
+                    self.assertTrue(PATHS.PROXY_JSON.exists())
+                else:
+                    self._settle(stub)
+                    self.assertIsNotNone(stub.poll(), "the proxy outlived the registry")
+                    self.assertFalse(PATHS.PROXY_JSON.exists())
+
+    def test_concurrent_teardowns_leave_no_orphan(self):
+        """#29 as observed: four concurrent `run`s finish, `ls` says no sessions, the proxy
+        still holds every pool port. A `run` that did not start the proxy tears its session
+        down and nothing more; a `down` adds _maybe_stop_proxy. Each worker's stop check
+        runs after its own removal, so the last one out sees an empty registry, and none
+        may defer forever."""
+        for down_style in (False, True):
+            with self.subTest("down" if down_style else "run"):
+                self.clear_sessions()
+                stub = self.start_stub_sock()
+                _autoreap(stub.pid)
+                self.proxy_meta(pid=stub.pid)
+                names = [f"r{i}" for i in range(4)]
+                for i, name in enumerate(names):
+                    self.write_session(name, 8090 + i)
+                    self.write_claim(8090 + i, name, os.getpid())
+                self.run_teardown_race(names, down_style=down_style)
+                self.assertEqual(SESSIONS.list_metas(), [])
+                self._settle(stub)
+                self.assertIsNotNone(stub.poll(),
+                                     "no sessions remain yet the proxy is still up — the "
+                                     "#29 orphan")
+                self.assertFalse(PATHS.PROXY_JSON.exists())
+                self.assertEqual(MITM._live_claims(), [])
 
     # -- provisioning and teardown -------------------------------------------------
 
     def test_provision_failure_cleans_everything(self):
         """A failed `msb create` releases the port claim and removes whatever sandbox msb
-        half-registered, or the next `up` with that name would collide."""
+        half-registered, or the next `up` with that name would collide. A first `up` must
+        not leave the proxy it caused to be started running over an empty registry."""
         stub = self.start_stub_sock()
         _autoreap(stub.pid)
         proxy = self.proxy_meta(pid=stub.pid)
@@ -772,6 +854,9 @@ class LifecycleTest(_FakeToolsCase):
         self.assertFalse(self.claim_path(port).exists(), "port claim leaked")
         self.assertIn("rm sg-prov1", self.msb_log(),
                       "the half-created sandbox was left behind in msb")
+        self._settle(stub)
+        self.assertIsNotNone(stub.poll(), "proxy left running with no session and no claim")
+        self.assertFalse(PATHS.PROXY_JSON.exists())
 
     def test_provision_name_race_spares_the_winner(self):
         """Losing the name race must not destroy the winner's freshly landed session."""
@@ -798,129 +883,34 @@ class LifecycleTest(_FakeToolsCase):
         self.assertEqual((SESSIONS.read_meta("racy") or {}).get("port"), 8091,
                          "winner's meta.json destroyed")
 
-    def test_teardown_keeps_session_while_sandbox_survives(self):
-        """If `msb rm` fails on a listed sandbox, a guest may still reach the port, so
-        the session dir and its claim both stay."""
-        self.write_session("t1", 8090)
-        self.write_claim(8090, "t1", _dead_pid())
-        self.msb_cfg({"rm_ok": False, "listed": ["sg-t1"]})
-        meta = SESSIONS.read_meta("t1")
-        with self.assertRaises(SystemExit):
-            LIFECYCLE._teardown_session(meta)
-        self.assertTrue(SESSIONS.session_dir("t1").exists(),
-                        "session dir removed while its guest may be alive")
-        self.assertTrue(self.claim_path(8090).exists(),
-                        "port freed while its guest may be alive")
-        self.msb_cfg({"rm_ok": True})
-        LIFECYCLE._teardown_session(meta)
-        self.assertFalse(SESSIONS.session_dir("t1").exists())
-        self.assertFalse(self.claim_path(8090).exists())
-
-    def test_teardown_forgives_rm_of_unregistered_sandbox(self):
-        """rm failing because the sandbox never registered is not a live guest."""
-        self.write_session("t2", 8090)
-        self.write_claim(8090, "t2", _dead_pid())
-        self.msb_cfg({"rm_ok": False, "listed": []})
-        LIFECYCLE._teardown_session(SESSIONS.read_meta("t2"))
-        self.assertFalse(SESSIONS.session_dir("t2").exists())
-        self.assertFalse(self.claim_path(8090).exists())
-
-    def test_teardown_releases_port_claim(self):
-        self.write_session("t3", 8090)
-        self.write_claim(8090, "t3", _dead_pid())
-        self.msb_cfg({"rm_ok": True})
-        LIFECYCLE._teardown_session(SESSIONS.read_meta("t3"))
-        self.assertFalse(SESSIONS.session_dir("t3").exists())
-        self.assertFalse(self.claim_path(8090).exists(), "port claim outlived its session")
-
-    # -- the proxy's lifetime follows the registry (#29) ---------------------------
-
-    def test_teardown_of_last_session_stops_the_proxy(self):
-        """#29: a `run` that found the proxy already up never offers to stop it, so the
-        stop must belong to the teardown itself — reached by every session-removing
-        path — not to each command's courtesy."""
-        stub = self.start_stub_sock()
-        _autoreap(stub.pid)
-        self.proxy_meta(pid=stub.pid)
-        self.write_session("last", 8090)
-        self.write_claim(8090, "last", os.getpid())
-        LIFECYCLE._teardown_session(SESSIONS.read_meta("last"))
-        self._settle(stub)
-        self.assertIsNotNone(stub.poll(),
-                             "the proxy outlived its last session — the #29 orphan")
-        self.assertFalse(PATHS.PROXY_JSON.exists())
-
-    def test_teardown_keeps_proxy_while_other_sessions_remain(self):
-        stub = self.start_stub_sock()
-        self.proxy_meta(pid=stub.pid)
-        self.write_session("going", 8090)
-        self.write_session("staying", 8091)
-        LIFECYCLE._teardown_session(SESSIONS.read_meta("going"))
-        self.assertIsNone(stub.poll(), "proxy stopped while a session still needs it")
-        self.assertTrue(PATHS.PROXY_JSON.exists())
-
-    def test_teardown_keeps_proxy_under_inflight_claim(self):
-        """`down <last>` racing an `up`: the claim of a session being born must keep
-        the proxy up through the teardown-side stop, same as through stop_proxy."""
-        stub = self.start_stub_sock()
-        self.proxy_meta(pid=stub.pid)
-        self.write_session("going", 8090)
-        self.write_claim(8091, "starting", os.getpid())
-        LIFECYCLE._teardown_session(SESSIONS.read_meta("going"))
-        self.assertIsNone(stub.poll(), "proxy killed under a starting session")
-        self.assertTrue(PATHS.PROXY_JSON.exists())
-
-    def test_concurrent_run_teardowns_leave_no_orphan(self):
-        """#29 as observed: four concurrent `run`s finish, `ls` says no sessions, the
-        proxy still holds every pool port. A run that did not start the proxy tears its
-        session down and nothing more, so the last teardown out must stop the proxy."""
-        stub = self.start_stub_sock()
-        _autoreap(stub.pid)
-        self.proxy_meta(pid=stub.pid)
-        names = [f"r{i}" for i in range(4)]
-        for i, name in enumerate(names):
-            self.write_session(name, 8090 + i)
-            self.write_claim(8090 + i, name, os.getpid())
-        self.run_teardown_race(names, down_style=False)
-        self.assertEqual(SESSIONS.list_metas(), [])
-        self._settle(stub)
-        self.assertIsNotNone(stub.poll(),
-                             "no sessions remain yet the proxy is still up — the #29 orphan")
-        self.assertFalse(PATHS.PROXY_JSON.exists())
-        self.assertEqual(MITM._live_claims(), [])
-
-    def test_concurrent_down_teardowns_stop_the_proxy(self):
-        """Racing `down`s, each seeing another's meta or claim: none may defer forever.
-        Each worker's stop-check runs after its own removal, so the last one out always
-        sees an empty registry and stops the proxy."""
-        stub = self.start_stub_sock()
-        _autoreap(stub.pid)
-        self.proxy_meta(pid=stub.pid)
-        names = [f"d{i}" for i in range(4)]
-        for i, name in enumerate(names):
-            self.write_session(name, 8090 + i)
-            self.write_claim(8090 + i, name, os.getpid())
-        self.run_teardown_race(names, down_style=True)
-        self._settle(stub)
-        self.assertIsNotNone(stub.poll(), "racing downs all deferred; proxy orphaned")
-        self.assertFalse(PATHS.PROXY_JSON.exists())
-
-    def test_provision_failure_stops_proxy_left_without_sessions(self):
-        """A first `up` whose provisioning fails must not leave the proxy it caused to
-        be started running over an empty registry."""
-        stub = self.start_stub_sock()
-        _autoreap(stub.pid)
-        proxy = self.proxy_meta(pid=stub.pid)
-        self.msb_cfg({"create_ok": False, "rm_ok": True})
-        port = MITM.pick_port(proxy, "solo")
-        ruleset = rule_engine.RuleSet.parse(RULE)
-        with self.assertRaises(SystemExit):
-            LIFECYCLE._provision_session("solo", "img", port, RULE, ruleset,
-                                   [], None, [], {"profiles": [], "command": None})
-        self._settle(stub)
-        self.assertIsNotNone(stub.poll(),
-                             "proxy left running with no session and no claim")
-        self.assertFalse(PATHS.PROXY_JSON.exists())
+    def test_teardown_frees_the_port_only_once_the_guest_is_gone(self):
+        """While a guest that can reach the port may exist, its session dir and claim stay,
+        and the teardown dies. A sandbox that never registered is no live guest."""
+        # (label, msb rm succeeds, sandboxes msb still lists, session and claim kept)
+        cases = [
+            ("rm succeeds", True, ["sg-t"], False),
+            ("rm fails on an unregistered sandbox", False, [], False),
+            ("rm fails on a listed sandbox", False, ["sg-t"], True),
+        ]
+        for label, rm_ok, listed, kept in cases:
+            with self.subTest(label):
+                self.clear_sessions()
+                self.write_session("t", 8090)
+                self.write_claim(8090, "t", _dead_pid())
+                self.msb_cfg({"rm_ok": rm_ok, "listed": listed})
+                meta = SESSIONS.read_meta("t")
+                if kept:
+                    with mock.patch.object(CONSOLE, "say"), self.assertRaises(SystemExit):
+                        LIFECYCLE._teardown_session(meta)
+                    self.assertTrue(SESSIONS.session_dir("t").exists(),
+                                    "session dir removed while its guest may be alive")
+                    self.assertTrue(self.claim_path(8090).exists(),
+                                    "port freed while its guest may be alive")
+                else:
+                    LIFECYCLE._teardown_session(meta)
+                    self.assertFalse(SESSIONS.session_dir("t").exists())
+                    self.assertFalse(self.claim_path(8090).exists(),
+                                     "port claim outlived its session")
 
     # -- readiness is identity, not liveness (#30) ---------------------------------
 
@@ -928,48 +918,44 @@ class LifecycleTest(_FakeToolsCase):
         """#30 as observed: with an orphan on the port, start_proxy's probe answered in
         milliseconds while its own mitmdump was still importing — it then failed its
         bind into the log alone and the guest talked to the wrong proxy. The collision
-        must be refused before the spawn, and must say so."""
-        port = _free_pool_base(1)
-        self.squat(port)
-        msg = self.expect_die(MITM.start_proxy, RULE, port)
-        self.assertIn(f"port {port} is already in use", msg)
-        self.assertFalse(self.mitm_argv.exists(),
-                         "a mitmdump was spawned against a port something else holds")
+        must be refused before the spawn, and name the holder when it is the shared
+        proxy, the one listener whose identity the control socket can vouch for."""
+        # (label, the squatter is the shared proxy, what the refusal names)
+        cases = [
+            ("unknown holder", False, ["port {port} is already in use"]),
+            ("the shared proxy", True,
+             ["port {port} is already in use", "pid {pid}", "silkgate ls"]),
+        ]
+        for label, shared, names in cases:
+            with self.subTest(label):
+                self.wipe_state()
+                self.mitm_argv.unlink(missing_ok=True)
+                port = _free_pool_base(1)
+                pid = None
+                if shared:
+                    pid = self.start_stub_sock().pid
+                    self.proxy_meta(pid=pid, base=port)
+                self.squat(port)
+                msg = self.expect_die(MITM.start_proxy, RULE, port)
+                for words in names:
+                    self.assertIn(words.format(port=port, pid=pid), msg)
+                self.assertFalse(self.mitm_argv.exists(),
+                                 "a mitmdump was spawned against a port something else holds")
 
-    def test_port_collision_names_the_shared_proxy(self):
-        """The error message is half the fix: when the squatter is the shared proxy —
-        the one listener whose identity the control socket can vouch for — the refusal
-        names its pid and points at `silkgate ls`, instead of leaving the next person
-        to trace a 403 back through a guest's apt output."""
-        stub = self.start_stub_sock()
-        base = _free_pool_base(1)
-        self.proxy_meta(pid=stub.pid, base=base)
-        self.squat(base)
-        msg = self.expect_die(MITM.start_proxy, RULE, base)
-        self.assertIn(f"pid {stub.pid}", msg)
-        self.assertIn("silkgate ls", msg)
-
-    def test_start_shared_proxy_skips_squatted_base_and_finds_next_range(self):
-        """A squatter in the first candidate range shifts the pool forward; no --port
-        override or manual kill is needed. The walk lands one past the blocker — the
-        first fully-free POOL_SIZE range, not the next POOL_SIZE-aligned one — and
-        proxy.json records the actual pool: contiguous, blocker excluded."""
+    def test_bind_failure_surfaces_from_the_log(self):
+        """A mitmdump that loses its bind reports it only inside the log file (stdout
+        and stderr both point there). The readiness loop must read it and fail fast,
+        naming the failure — not wait out the timeout, and never report ready."""
+        self.install_mitmdump(FAKE_MITMDUMP_BINDLESS_SRC)
         def body():
-            base = _free_pool_base(2 * MITM.POOL_SIZE)
-            self.squat(base + 3)
-            # our own squatter shifts the pool to base + 4 on purpose; any other
-            # landing point is a concurrent binder's
-            meta = self.start_shared_or_theft(base, base + 4)
-            self.assertEqual(meta["ports"],
-                             list(range(base + 4, base + 4 + MITM.POOL_SIZE)),
-                             "pool is not the contiguous range one past the squatter")
-            self.assertNotIn(base + 3, meta["ports"],
-                             "the squatted port ended up inside the pool")
-            self.assertEqual(meta["base_port"], meta["ports"][0],
-                             "proxy.json base_port does not match the actual first port")
-            self.assertTrue(PATHS.PROXY_JSON.exists())
-            MITM.stop_proxy(meta)
-            self.assertFalse(PATHS.PROXY_JSON.exists())
+            port = _free_pool_base(1)
+            msg = self.expect_die(MITM.start_proxy, RULE, port)
+            if _port_theft(msg):
+                # the pre-spawn probe met a thief and refused, so the bindless fake
+                # never ran; the die under test is the log scan's, on a fresh port
+                raise _PortTheft(msg)
+            self.assertIn("address already in use", msg,
+                          "the bind error stayed buried in the log file")
         self.retry_port_theft(body)
 
     def test_port_free_sees_an_ipv6_only_squatter(self):
@@ -985,6 +971,29 @@ class LifecycleTest(_FakeToolsCase):
         self.squat(port, host="::1")
         self.assertFalse(MITM._port_free(port),
                          "a ::1-only listener was not seen: only IPv4 was probed")
+
+    # -- the pool: where it lands, and when it may not move -------------------------
+
+    def test_start_shared_proxy_skips_squatted_base_and_finds_next_range(self):
+        """A squatter in the first candidate range shifts the pool forward; no --port
+        override or manual kill is needed. The walk lands one past the blocker — the
+        first fully-free POOL_SIZE range, not the next POOL_SIZE-aligned one — and
+        proxy.json records the actual pool: contiguous, blocker excluded."""
+        def body():
+            base = _free_pool_base(2 * MITM.POOL_SIZE)
+            self.squat(base + 3)
+            # our own squatter shifts the pool to base + 4 on purpose; any other
+            # landing point is a concurrent binder's
+            meta = self.start_shared_or_theft(base, base + 4)
+            self.assertEqual(meta["ports"],
+                             list(range(base + 4, base + 4 + MITM.POOL_SIZE)),
+                             "pool is not the contiguous range one past the squatter")
+            self.assertEqual(meta["base_port"], meta["ports"][0],
+                             "proxy.json base_port does not match the actual first port")
+            self.assertEqual(MITM.read_proxy(), meta)
+            MITM.stop_proxy(meta)
+            self.assertFalse(PATHS.PROXY_JSON.exists())
+        self.retry_port_theft(body)
 
     def test_start_shared_proxy_dies_when_no_free_range_exists(self):
         """With the base itself free but one squatter inside every candidate range,
@@ -1029,26 +1038,26 @@ class LifecycleTest(_FakeToolsCase):
         self.skipTest(f"ports {base}..65535 busy on every attempt — {died}")
 
     def test_restart_with_surviving_session_never_floats_the_pool(self):
-        """A surviving guest's port is fixed, so a restart with a squatter on the recorded
-        base must die naming that port, never move the pool as a session-free start would."""
-        base = _free_pool_base(2 * MITM.POOL_SIZE)
-        self.proxy_meta(pid=_dead_pid(), base=base)
-        self.write_session("kept", base + 2)
-        self.squat(base)
-        msg = self.expect_die(MITM.ensure_proxy, base)
-        self.assertIn(f"port {base} is already in use", msg)
-
-    def test_restart_dies_naming_the_session_whose_port_is_squatted(self):
-        """When the squatter sits on the very port a surviving session is frozen
-        onto, the refusal names both — that port cannot be walked past or reassigned
-        without handing the session's traffic to whoever binds it."""
-        base = _free_pool_base(2 * MITM.POOL_SIZE)
-        self.proxy_meta(pid=_dead_pid(), base=base)
-        self.write_session("kept", base + 2)
-        self.squat(base + 2)
-        msg = self.expect_die(MITM.ensure_proxy, base)
-        self.assertIn(f"port {base + 2}", msg)
-        self.assertIn("kept", msg)
+        """A surviving guest's port is fixed, so a restart with a squatter in the recorded
+        pool dies naming the squatted port, never moves the pool as a session-free start
+        would. A squatter on the session's own port is named with the session: that port
+        cannot be walked past or reassigned without handing its traffic to the squatter."""
+        # (label, squatter's offset in the pool, what the refusal names). The session
+        # sits at offset 2.
+        cases = [
+            ("squatter on the base", 0, ["port {base} is already in use"]),
+            ("squatter on the session's port", 2, ["port {session_port}", "kept"]),
+        ]
+        for label, offset, names in cases:
+            with self.subTest(label):
+                self.wipe_state()
+                base = _free_pool_base(2 * MITM.POOL_SIZE)
+                self.proxy_meta(pid=_dead_pid(), base=base)
+                self.write_session("kept", base + 2)
+                self.squat(base + offset)
+                msg = self.expect_die(MITM.ensure_proxy, base)
+                for words in names:
+                    self.assertIn(words.format(base=base, session_port=base + 2), msg)
 
     def test_restart_with_surviving_session_reuses_recorded_pool(self):
         """The healthy half of the pinning rule: with the recorded pool still free,
@@ -1066,71 +1075,35 @@ class LifecycleTest(_FakeToolsCase):
                              "restart did not reuse the pool the session was claimed from")
         self.retry_port_theft(body)
 
-    def test_bind_failure_surfaces_from_the_log(self):
-        """A mitmdump that loses its bind reports it only inside the log file (stdout
-        and stderr both point there). The readiness loop must read it and fail fast,
-        naming the failure — not wait out the timeout, and never report ready."""
-        self.install_mitmdump(FAKE_MITMDUMP_BINDLESS_SRC)
-        def body():
-            port = _free_pool_base(1)
-            msg = self.expect_die(MITM.start_proxy, RULE, port)
-            if _port_theft(msg):
-                # the pre-spawn probe met a thief and refused, so the bindless fake
-                # never ran; the die under test is the log scan's, on a fresh port
-                raise _PortTheft(msg)
-            self.assertIn("address already in use", msg,
-                          "the bind error stayed buried in the log file")
-        self.retry_port_theft(body)
-
-    def test_wait_control_sock_verifies_the_owner(self):
-        """Given a pid, the control-socket wait accepts only that process answering:
-        ports coming up says nothing about who owns the socket."""
-        stub = self.start_stub_sock()
-        MITM._wait_control_sock(2, stub.pid)      # the stub answering as itself: ready
-        msg = self.expect_die(MITM._wait_control_sock, 2, stub.pid + 1)
-        self.assertIn(str(stub.pid), msg)
-
-    # -- proxy entry points: bind address and rawtcp --------------------------------
+    # -- proxy entry points: bind address, rawtcp, the events file ------------------
 
     def test_start_shared_proxy_binds_loopback_and_disables_rawtcp(self):
         def body():
             base = _free_pool_base(MITM.POOL_SIZE)
             meta = self.start_shared_or_theft(base, base)
-            argv = json.loads(self.mitm_argv.read_text())
-            pairs = self._flag_pairs(argv)
-            self.assertIn(("--set", "rawtcp=false"), pairs,
-                          "raw-TCP fallback left on: an unparsable CONNECT becomes a tunnel")
-            modes = [m.split("@", 1)[1] for f, m in pairs if f == "--mode"]
-            for port in range(base, base + MITM.POOL_SIZE):
-                for addr in ("127.0.0.1", "::1"):
-                    self.assertIn(f"{addr}:{port}", modes,
-                                  "every pool port needs both loopback families: a guest "
-                                  "resolves the host alias to its IPv6 address first")
-            self.assertEqual(len(modes), MITM.POOL_SIZE * 2,
-                             "a bind beyond the two loopbacks would widen the exposure")
-            # Both families must actually accept, not merely appear in the argv: a guest
-            # resolves the host alias to its IPv6 address first, so a v4-only listener is
-            # reached by nothing that trusts getaddrinfo's ordering.
-            for addr in ("127.0.0.1", "::1"):
-                with socket.create_connection((addr, base), timeout=2):
-                    pass
-            lan = _lan_ip()
-            if lan:
-                with self.assertRaises(OSError, msg=f"pool port reachable via LAN addr {lan}"):
-                    socket.create_connection((lan, base), timeout=2).close()
+            self.assert_loopback_only(range(base, base + MITM.POOL_SIZE))
             MITM.stop_proxy(meta)
             self.assertFalse(PATHS.PROXY_JSON.exists())
         self.retry_port_theft(body)
 
+    def test_start_proxy_binds_loopback_and_disables_rawtcp(self):
+        def body():
+            port = _free_pool_base(1)
+            proc, _log = self.run_or_theft(MITM.start_proxy, RULE, port)
+            self.addCleanup(self._kill, proc)
+            self.assert_loopback_only([port])
+            FOREGROUND.stop(proc)
+        self.retry_port_theft(body)
+
     def test_start_shared_proxy_events_file(self):
-        """meta["events"] exists, its stamp matches the log's, and the events env var reaches the child."""
+        """meta["events"] exists, its stamp matches the log's, and the events env var
+        reaches the child: it is the file the audit records land in."""
         def body():
             base = _free_pool_base(MITM.POOL_SIZE)
             meta = self.run_or_theft(MITM.start_shared_proxy, base)
             _autoreap(meta["pid"])
             self.addCleanup(self._kill_pid, meta["pid"])
 
-            # meta must carry the events path
             self.assertIn("events", meta, "start_shared_proxy must add 'events' to proxy.json")
             log_name = Path(meta["log"]).name          # proxy-STAMP.log
             events_name = Path(meta["events"]).name    # events-STAMP.jsonl
@@ -1138,7 +1111,6 @@ class LifecycleTest(_FakeToolsCase):
             events_stamp = events_name[len("events-"):-len(".jsonl")]
             self.assertEqual(events_stamp, log_stamp, "events stamp must match the log stamp")
 
-            # SILKGATE_EGRESS_EVENTS_FILE must have reached the child
             env_file = Path(self.mitm_argv.parent, self.mitm_argv.name + ".env")
             self.assertTrue(env_file.exists(), "the fake mitmdump did not record its environment")
             child_env = json.loads(env_file.read_text())
@@ -1147,51 +1119,33 @@ class LifecycleTest(_FakeToolsCase):
             MITM.stop_proxy(meta)
         self.retry_port_theft(body)
 
-    def test_start_proxy_binds_loopback_and_disables_rawtcp(self):
-        def body():
-            port = _free_pool_base(1)
-            proc, _log = self.run_or_theft(MITM.start_proxy, RULE, port)
-            self.addCleanup(self._kill, proc)
-            argv = json.loads(self.mitm_argv.read_text())
-            pairs = self._flag_pairs(argv)
-            self.assertIn(("--set", "rawtcp=false"), pairs)
-            modes = [m.split("@", 1)[1] for f, m in pairs if f == "--mode"]
-            self.assertEqual(sorted(modes), sorted([f"127.0.0.1:{port}", f"::1:{port}"]))
-            for addr in ("127.0.0.1", "::1"):
-                with socket.create_connection((addr, port), timeout=2):
-                    pass
-            lan = _lan_ip()
-            if lan:
-                with self.assertRaises(OSError, msg=f"verify proxy reachable via LAN addr {lan}"):
-                    socket.create_connection((lan, port), timeout=2).close()
-            FOREGROUND.stop(proc)
-        self.retry_port_theft(body)
-
-    def test_modes_place_one_listener_per_bind_address(self):
-        """A mode spec is the only way to bind more than one address, and its grammar
-        splits host from port at the last colon — so an IPv6 literal must go in bare."""
-        self.assertEqual(MITM._modes(8090),
-                         ["--mode", "regular@127.0.0.1:8090", "--mode", "regular@::1:8090"])
-        for binds, want in (
-            (("127.0.0.1",), ["regular@127.0.0.1:9000"]),
-            (("::1",), ["regular@::1:9000"]),
-            (("10.0.0.2", "fd00::2"), ["regular@10.0.0.2:9000", "regular@fd00::2:9000"]),
-        ):
-            with mock.patch.object(MITM, "PROXY_BINDS", binds):
-                self.assertEqual([a for a in MITM._modes(9000) if a != "--mode"], want)
-                # Brackets would be read as part of the hostname and fail to resolve.
-                self.assertNotIn("[", "".join(MITM._modes(9000)))
-
-    def test_bind_override_is_a_list_and_drives_the_readiness_probe(self):
+    def test_bind_addresses_drive_listeners_and_readiness_probe(self):
         """SILKGATE_PROXY_BIND exists for a platform whose guests reach the host on a real
-        interface; the probe follows the bind so the two cannot drift apart."""
+        interface; it defaults to the two loopbacks. A mode spec is the only way to bind
+        more than one address, and its grammar splits host from port at the last colon,
+        so an IPv6 literal goes in bare: brackets would be read as part of the hostname.
+        The readiness probe follows the bind so the two cannot drift apart, dialing a
+        wildcard through loopback."""
         self.assertEqual(MITM.PROXY_BINDS, ("127.0.0.1", "::1"))
-        self.assertEqual(MITM._probe_addr(8090), ("127.0.0.1", 8090))
-        with mock.patch.object(MITM, "PROXY_BINDS", ("::1",)):
-            self.assertEqual(MITM._probe_addr(8090), ("::1", 8090))
-        for wildcard, dialed in (("0.0.0.0", "127.0.0.1"), ("::", "::1")):
-            with mock.patch.object(MITM, "PROXY_BINDS", (wildcard,)):
-                self.assertEqual(MITM._probe_addr(8090), (dialed, 8090))
+        # (label, PROXY_BINDS, the --mode values for port 9000, the addresses probed)
+        cases = [
+            ("default loopbacks", ("127.0.0.1", "::1"),
+             ["regular@127.0.0.1:9000", "regular@::1:9000"],
+             [("127.0.0.1", 9000), ("::1", 9000)]),
+            ("ipv4 only", ("127.0.0.1",), ["regular@127.0.0.1:9000"], [("127.0.0.1", 9000)]),
+            ("ipv6 only", ("::1",), ["regular@::1:9000"], [("::1", 9000)]),
+            ("a real interface pair", ("10.0.0.2", "fd00::2"),
+             ["regular@10.0.0.2:9000", "regular@fd00::2:9000"],
+             [("10.0.0.2", 9000), ("fd00::2", 9000)]),
+            ("ipv4 wildcard", ("0.0.0.0",), ["regular@0.0.0.0:9000"], [("127.0.0.1", 9000)]),
+            ("ipv6 wildcard", ("::",), ["regular@:::9000"], [("::1", 9000)]),
+        ]
+        for label, binds, modes, probed in cases:
+            with self.subTest(label), mock.patch.object(MITM, "PROXY_BINDS", binds):
+                args = MITM._modes(9000)
+                self.assertEqual(args[0::2], ["--mode"] * len(modes))
+                self.assertEqual(args[1::2], modes)
+                self.assertEqual(MITM._probe_addrs(9000), probed)
 
 
 def _start_proxy_worker(barrier, port):
@@ -1333,9 +1287,15 @@ class InterruptTest(unittest.TestCase):
     maxDiff = None
 
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory(prefix="sgint-")
-        self.addCleanup(self._tmp.cleanup)
-        root = Path(self._tmp.name)
+        self.fresh_home()
+
+    # -- plumbing ----------------------------------------------------------------
+
+    def fresh_home(self):
+        """A new scratch HOME, fake tools and pool base: setUp's, and each table row's."""
+        tmp = tempfile.TemporaryDirectory(prefix="sgint-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
         self.home = root / "home"
         self.home.mkdir()
         self.silk = self.home / ".silkgate"
@@ -1357,9 +1317,7 @@ class InterruptTest(unittest.TestCase):
                         FAKE_MITM_ARGV=str(self.mitm_argv))
         self.env.pop("SILKGATE_PROXY_BIND", None)
         self.base = _free_pool_base(MITM.POOL_SIZE)
-        self.addCleanup(self._kill_recorded_mitm)
-
-    # -- plumbing ----------------------------------------------------------------
+        self.addCleanup(self._kill_recorded_mitm, self.mitm_argv)
 
     def cfg(self, cfg):
         (self.msb_dir / "cfg").write_text(json.dumps(cfg))
@@ -1465,8 +1423,9 @@ class InterruptTest(unittest.TestCase):
             if stream:
                 stream.close()
 
-    def _kill_recorded_mitm(self):
-        pidfile = Path(str(self.mitm_argv) + ".pid")
+    @staticmethod
+    def _kill_recorded_mitm(mitm_argv):
+        pidfile = Path(str(mitm_argv) + ".pid")
         if pidfile.exists():
             try:
                 os.kill(int(pidfile.read_text()), signal.SIGKILL)
@@ -1516,35 +1475,46 @@ class InterruptTest(unittest.TestCase):
         (sdir / "meta.json").write_text(json.dumps(meta))
         return sdir
 
-    # -- run ---------------------------------------------------------------------
+    # -- run and up: an interrupt in any phase unwinds the session whole ----------
 
-    def test_run_sigint_during_the_guest_command(self):
-        """Ctrl-C mid-command: the guest dies, the session is torn down whole, and the
-        user sees no traceback — just status 130, the shell's own convention."""
-        self.cfg({"exec_sleep": 120})
-        proc = self.spawn_reaching(self.run_argv, self.marker("exec-live"),
-                                   "the guest command to start")
-        self.interrupt(proc)
-        out, err = self.finish(proc)
-        self.assert_quiet(err)
-        self.assertEqual(proc.returncode, 130, err)
-        self.assert_no_leftovers(err)
-        self.assertIn("rm sg-", self.msb_log(), "the guest sandbox was never removed")
-
-    def test_run_sigint_during_provisioning(self):
-        """Ctrl-C while msb create is in flight: the half-made session is unwound —
-        staging dir, port claim, half-registered sandbox, proxy — with status 130."""
-        self.cfg({"create_sleep": 120})
-        proc = self.spawn_reaching(self.run_argv, self.marker("create-live"),
-                                   "msb create to start")
-        self.interrupt(proc)
-        out, err = self.finish(proc)
-        self.assert_quiet(err)
-        self.assertEqual(proc.returncode, 130, err)
-        self.assert_no_leftovers(err)
-        self.assertIn("rm sg-", self.msb_log(),
-                      "a create the interrupt cut short can still have registered "
-                      "the sandbox; nothing removed it")
+    def test_interrupt_in_any_phase_unwinds_whole(self):
+        """Whatever phase a signal lands in, the session comes down whole: staging dir,
+        port claim, the sandbox (a create the signal cut short can still have registered
+        it), and the proxy. The exit is the shell's convention for the signal, with no
+        traceback. SIGHUP is the terminal closing over a live run: it must reach the
+        finally blocks, not kill silkgate outright. SIGTERM makes `timeout N silkgate run`
+        safe. The Tier-1 probe window, after the guest exists and before it is handed
+        over, must not leave an unproven session up behind a failed command. `up` unwinds
+        whole too: nothing of the user's is in the guest until exec or attach run, and a
+        session left up would hide that the command failed."""
+        argv = {"run": self.run_argv, "up": self.up_argv}
+        # (label, entry point, msb cfg holding the phase open, the phase's marker,
+        #  signal, exit status)
+        cases = [
+            ("run, guest command, SIGINT", "run", {"exec_sleep": 120}, "exec-live",
+             signal.SIGINT, 130),
+            ("run, provisioning, SIGINT", "run", {"create_sleep": 120}, "create-live",
+             signal.SIGINT, 130),
+            ("run, guest command, SIGHUP", "run", {"exec_sleep": 120}, "exec-live",
+             signal.SIGHUP, 129),
+            ("run, guest command, SIGTERM", "run", {"exec_sleep": 120}, "exec-live",
+             signal.SIGTERM, 143),
+            ("up, provisioning, SIGINT", "up", {"create_sleep": 120}, "create-live",
+             signal.SIGINT, 130),
+            ("up, Tier-1 probe, SIGINT", "up", {"tier1_sleep": 120}, "tier1-live",
+             signal.SIGINT, 130),
+        ]
+        for label, entry, cfg, phase, sig, status in cases:
+            with self.subTest(label):
+                self.fresh_home()
+                self.cfg(cfg)
+                proc = self.spawn_reaching(argv[entry], self.marker(phase), phase)
+                self.interrupt(proc, sig)
+                out, err = self.finish(proc)
+                self.assert_quiet(err)
+                self.assertEqual(proc.returncode, status, err)
+                self.assert_no_leftovers(err)
+                self.assertIn("rm sg-", self.msb_log(), "the guest sandbox was never removed")
 
     def test_run_second_sigint_does_not_abort_the_teardown(self):
         """The impatient second Ctrl-C, landing mid-unwind: it is deferred (and said
@@ -1584,29 +1554,6 @@ class InterruptTest(unittest.TestCase):
         self.assert_no_leftovers(err)
         self.assertIn("rm sg-", self.msb_log(), "the guest sandbox was never removed")
 
-    def test_run_sighup_unwinds_like_sigterm(self):
-        """The terminal closing over a live run: SIGHUP must reach the finally blocks
-        — status 129, session and proxy gone — not kill silkgate outright."""
-        self.cfg({"exec_sleep": 120})
-        proc = self.spawn_reaching(self.run_argv, self.marker("exec-live"),
-                                   "the guest command to start")
-        self.interrupt(proc, signal.SIGHUP)
-        out, err = self.finish(proc)
-        self.assertEqual(proc.returncode, 129,
-                         f"SIGHUP did not run the unwind (exit {proc.returncode})")
-        self.assert_no_leftovers(err)
-
-    def test_run_sigterm_still_cleans_up(self):
-        """`timeout N silkgate run` is safe: SIGTERM exits 143 through the same unwind."""
-        self.cfg({"exec_sleep": 120})
-        proc = self.spawn_reaching(self.run_argv, self.marker("exec-live"),
-                                   "the guest command to start")
-        self.interrupt(proc, signal.SIGTERM)
-        out, err = self.finish(proc)
-        self.assert_quiet(err)
-        self.assertEqual(proc.returncode, 143, err)
-        self.assert_no_leftovers(err)
-
     def test_run_sigint_during_the_proxy_wait(self):
         """Ctrl-C inside the up-to-15s readiness wait — the impatient interrupt a slow
         proxy invites. The mitmdump just spawned has no record yet; if this exit does
@@ -1623,36 +1570,6 @@ class InterruptTest(unittest.TestCase):
         self.wait_for(lambda: not live.exists(), "the spawned mitmdump to be stopped",
                       timeout=10)
         self.assertFalse((self.silk / "proxy.json").exists())
-
-    # -- up ----------------------------------------------------------------------
-
-    def test_up_sigint_during_provisioning(self):
-        """An interrupted `up` unwinds whole: no session dir, no claim, no proxy —
-        and quietly. (What to leave behind is a judgement: nothing of the user's is
-        in the guest until exec/attach run, after `up` returns, and a session left
-        up would hide that the command failed.)"""
-        self.cfg({"create_sleep": 120})
-        proc = self.spawn_reaching(self.up_argv, self.marker("create-live"),
-                                   "msb create to start")
-        self.interrupt(proc)
-        out, err = self.finish(proc)
-        self.assert_quiet(err)
-        self.assertEqual(proc.returncode, 130, err)
-        self.assert_no_leftovers(err)
-
-    def test_up_sigint_during_the_tier1_probe(self):
-        """The window after the guest exists and before it is handed over: an
-        interrupt here must not leave an unproven session up behind a failed
-        command — the leak `up` had, since nothing here was under a finally."""
-        self.cfg({"tier1_sleep": 120})
-        proc = self.spawn_reaching(self.up_argv, self.marker("tier1-live"),
-                                   "the Tier-1 probe to start")
-        self.interrupt(proc)
-        out, err = self.finish(proc)
-        self.assert_quiet(err)
-        self.assertEqual(proc.returncode, 130, err)
-        self.assert_no_leftovers(err)
-        self.assertIn("rm sg-s1", self.msb_log(), "the booted guest was never removed")
 
     def test_up_under_nohup_ignores_sighup(self):
         """nohup's SIG_IGN is the caller declaring hangups expected; installing the
@@ -1671,31 +1588,28 @@ class InterruptTest(unittest.TestCase):
 
     # -- exec / attach: the session is the user's; an interrupt ends only the command
 
-    def test_exec_sigint_leaves_the_session_alone(self):
-        sdir = self.write_session("s1", self.base)
-        self.cfg({"exec_sleep": 120})
-        proc = self.spawn_reaching(lambda: ("exec", "s1", "--", "guestcmd"),
-                                   self.marker("exec-live"),
-                                   "the exec'd command to start")
-        self.interrupt(proc)
-        out, err = self.finish(proc)
-        self.assert_quiet(err)
-        self.assertEqual(proc.returncode, 130, err)
-        self.assertTrue(sdir.exists(), "Ctrl-C in an exec tore down a persistent session")
-        self.assertNotIn("rm sg-s1", self.msb_log(),
-                         "Ctrl-C in an exec removed a persistent session's sandbox")
-
-    def test_attach_sigint_leaves_the_session_alone(self):
-        sdir = self.write_session("s1", self.base, command=["guestcmd"])
-        self.cfg({"exec_sleep": 120})
-        proc = self.spawn_reaching(lambda: ("attach", "s1"),
-                                   self.marker("exec-live"),
-                                   "the attached command to start")
-        self.interrupt(proc)
-        out, err = self.finish(proc)
-        self.assert_quiet(err)
-        self.assertEqual(proc.returncode, 130, err)
-        self.assertTrue(sdir.exists(), "Ctrl-C in an attach tore down the session")
+    def test_command_sigint_leaves_the_session_alone(self):
+        # (label, argv, the session's recorded command)
+        cases = [
+            ("exec", ("exec", "s1", "--", "guestcmd"), None),
+            ("attach", ("attach", "s1"), ["guestcmd"]),
+        ]
+        for label, argv, command in cases:
+            with self.subTest(label):
+                self.fresh_home()
+                sdir = self.write_session("s1", self.base, command=command)
+                self.cfg({"exec_sleep": 120})
+                proc = self.spawn_reaching(lambda: argv, self.marker("exec-live"),
+                                           f"the {label}'d command to start")
+                self.interrupt(proc)
+                out, err = self.finish(proc)
+                self.assert_quiet(err)
+                self.assertEqual(proc.returncode, 130, err)
+                self.assertTrue(sdir.exists(),
+                                f"Ctrl-C in an {label} tore down a persistent session")
+                self.assertNotIn("rm sg-s1", self.msb_log(),
+                                 f"Ctrl-C in an {label} removed a persistent session's "
+                                 "sandbox")
 
     # -- down --------------------------------------------------------------------
 

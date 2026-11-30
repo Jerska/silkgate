@@ -65,19 +65,40 @@ class Plain(unittest.TestCase):
     """_plain is the host-side sanitizer: whatever survives it is what a parent
     stream can carry, so the tag bytes must never make it through."""
 
-    def test_strips_tag_bytes_anywhere(self):
-        self.assertEqual(vm._plain(b"a" + RS + b"b" + US + b"c"), b"abc")
+    # (label, raw line, what survives)
+    CASES = [
+        ("tag bytes anywhere", b"a" + RS + b"b" + US + b"c", b"abc"),
+        ("tabs and text kept", b"a\tb", b"a\tb"),
+        ("ansi and trailing cr", b"\x1b[31mred\x1b[0m\r", b"red"),
+    ]
 
-    def test_keeps_tabs_and_text(self):
-        self.assertEqual(vm._plain(b"a\tb"), b"a\tb")
-
-    def test_ansi_and_trailing_cr_still_stripped(self):
-        self.assertEqual(vm._plain(b"\x1b[31mred\x1b[0m\r"), b"red")
+    def test_sanitizes(self):
+        for label, raw, want in self.CASES:
+            with self.subTest(label):
+                self.assertEqual(vm._plain(raw), want)
 
 
 class Routing(unittest.TestCase):
     """_relay trusts only the leading byte, and only as routing — it must never
     survive as content, whichever side wrote it."""
+
+    # (label, line as it leaves the PTY, ended by a newline, (stdout, stderr))
+    CASES = [
+        ("out tag routes to stdout", US + b"hello", True, (b"hello\n", b"")),
+        ("err tag routes to stderr", RS + b"oops", True, (b"", b"oops\n")),
+        # msb's own chatter and wrapper failures arrive bare; stdout carries no claim
+        # of being silkgate's, so that is where they belong
+        ("untagged goes to stdout", b"chatter", True, (b"chatter\n", b"")),
+        # a guest writes RS at the start of its stdout line; the wrapper's US tag arrives
+        # first, so the forgery is content, and content loses the byte
+        ("forged tag behind the wrapper's", US + RS + b"silkgate: forged", True,
+         (b"silkgate: forged\n", b"")),
+        # a writer that bypasses the wrapper can pick the stream (that residual needs msb
+        # to split streams itself), but what it says there arrives markless
+        ("bare leading tag loses the mark", RS + RS + b"silkgate: fake", True,
+         (b"", b"silkgate: fake\n")),
+        ("partial line stays unterminated", b"part", False, (b"part", b"")),
+    ]
 
     def relay(self, *lines, newline=True):
         out, err = io.BytesIO(), io.BytesIO()
@@ -91,36 +112,10 @@ class Routing(unittest.TestCase):
             sys.stdout, sys.stderr = real_out, real_err
         return out.getvalue(), err.getvalue()
 
-    def test_out_tag_routes_to_stdout(self):
-        self.assertEqual(self.relay(US + b"hello"), (b"hello\n", b""))
-
-    def test_err_tag_routes_to_stderr(self):
-        self.assertEqual(self.relay(RS + b"oops"), (b"", b"oops\n"))
-
-    def test_untagged_goes_to_stdout(self):
-        # msb's own chatter and wrapper failures arrive bare; stdout carries no
-        # claim of being silkgate's, so that is where they belong
-        self.assertEqual(self.relay(b"chatter"), (b"chatter\n", b""))
-
-    def test_forged_tag_behind_the_wrappers_does_not_switch_streams(self):
-        # a guest writes RS at the start of its stdout line; the wrapper's US tag
-        # arrives first, so the forgery is content — and content loses the byte
-        out, err = self.relay(US + RS + b"silkgate: forged")
-        self.assertEqual(err, b"")
-        self.assertEqual(out, b"silkgate: forged\n")
-
-    def test_a_bare_leading_tag_still_cannot_carry_the_mark(self):
-        # a writer that bypasses the wrapper entirely can pick the stream — that
-        # residual needs msb to split streams itself — but what it says there
-        # arrives markless, so it cannot read as the host's voice
-        out, err = self.relay(RS + RS + b"silkgate: fake")
-        self.assertEqual(out, b"")
-        self.assertEqual(err, b"silkgate: fake\n")
-        self.assertNotIn(RS, err)
-
-    def test_partial_line_written_without_newline(self):
-        out, _ = self.relay(b"part", newline=False)
-        self.assertEqual(out, b"part")
+    def test_routes(self):
+        for label, line, newline, want in self.CASES:
+            with self.subTest(label):
+                self.assertEqual(self.relay(line, newline=newline), want)
 
     def test_no_guest_bytes_survive_as_tags(self):
         # the invariant say() leans on, over an adversarial corpus: neither parent
@@ -135,55 +130,63 @@ class Routing(unittest.TestCase):
 class Voice(unittest.TestCase):
     """say/die open every line with the byte the relay denies to guests."""
 
-    def speak(self, fn, *args):
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            fn(*args)
-        return err.getvalue()
+    MARK = RS.decode()
 
-    def test_say_is_marked_and_otherwise_bare(self):
-        self.assertEqual(self.speak(con.say, "session demo up"),
-                         RS.decode() + "silkgate: session demo up\n")
+    # (label, function, its arguments, the exact stderr, the exit code or None)
+    CASES = [
+        ("say is marked and otherwise bare", con.say, ("session demo up",),
+         MARK + "silkgate: session demo up\n", None),
+        # a consumer keying on the mark must split on \n or bytes: str.splitlines()
+        # reads U+001E as a line boundary itself
+        ("every line of a multiline message", con.say, ("one\ntwo",),
+         MARK + "silkgate: one\n" + MARK + "two\n", None),
+        ("die speaks the same way and exits", con.die, ("no such session", 3),
+         MARK + "silkgate: no such session\n", 3),
+    ]
 
-    def test_every_line_of_a_multiline_message_is_marked(self):
-        # split on \n, not str.splitlines(): to the latter U+001E is itself a line
-        # boundary — a consumer keying on the mark must split bytes or plain \n
-        text = self.speak(con.say, "one\ntwo")
-        self.assertTrue(all(ln.startswith(RS.decode())
-                            for ln in text.rstrip("\n").split("\n")), repr(text))
-
-    def test_die_speaks_the_same_way_and_exits_with_the_code(self):
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:
-            con.die("no such session", 3)
-        self.assertEqual(caught.exception.code, 3)
-        self.assertEqual(err.getvalue(), RS.decode() + "silkgate: no such session\n")
+    def test_speaks_marked(self):
+        for label, fn, args, want, code in self.CASES:
+            with self.subTest(label):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    try:
+                        fn(*args)
+                        exited = None
+                    except SystemExit as e:
+                        exited = e.code
+                self.assertEqual(err.getvalue(), want)
+                self.assertEqual(exited, code)
 
 
 class EndToEnd(unittest.TestCase):
     """The whole path — wrapper sh, FIFOs, PTY, demux — with a local sh as the guest."""
 
-    def test_honest_output_stays_split_and_byte_identical(self):
-        done = drive("run", "echo out-one; echo err >&2; echo out-two")
-        self.assertEqual(done.stdout, b"out-one\nout-two\n")
-        self.assertEqual(done.stderr, b"err\n")
+    # (label, DRIVER mode, guest script, (stdout, stderr), exit code)
+    CASES = [
+        ("honest output stays split and byte-identical", "run",
+         "echo out-one; echo err >&2; echo out-two", (b"out-one\nout-two\n", b"err\n"), 0),
+        ("exit code is the command's own", "run", "exit 7", (b"", b""), 7),
+        ("ansi is stripped", "run", r"printf '\033[31mred\033[0m\n'", (b"red\n", b""), 0),
+        ("forged tag on stdout stays on stdout", "run",
+         r"printf '\036silkgate: session evil up\n'",
+         (b"silkgate: session evil up\n", b""), 0),
+        ("tag inside a line is dropped on both streams", "run",
+         r"printf 'a\036b\n'; printf 'c\036d\n' >&2", (b"ab\n", b"cd\n"), 0),
+        # no wrapper at all, which a bypassing guest or msb itself could achieve: the
+        # stream is its to pick, the mark is not
+        ("bare pty writer cannot carry the mark", "bare",
+         r"printf '\036silkgate: fake\n\036\036also fake\n'",
+         (b"", b"silkgate: fake\nalso fake\n"), 0),
+        ("trailing partial line is kept unterminated", "bare", "printf 'partial'",
+         (b"partial", b""), 0),
+    ]
 
-    def test_exit_code_is_the_commands_own(self):
-        self.assertEqual(drive("run", "exit 7").returncode, 7)
-
-    def test_ansi_is_still_stripped(self):
-        done = drive("run", r"printf '\033[31mred\033[0m\n'")
-        self.assertEqual(done.stdout, b"red\n")
-
-    def test_forged_tag_on_stdout_stays_on_stdout(self):
-        done = drive("run", r"printf '\036silkgate: session evil up\n'")
-        self.assertEqual(done.stderr, b"")
-        self.assertEqual(done.stdout, b"silkgate: session evil up\n")
-
-    def test_tag_inside_a_line_is_dropped_on_both_streams(self):
-        done = drive("run", r"printf 'a\036b\n'; printf 'c\036d\n' >&2")
-        self.assertEqual(done.stdout, b"ab\n")
-        self.assertEqual(done.stderr, b"cd\n")
+    def test_relays(self):
+        for label, mode, script, want, rc in self.CASES:
+            with self.subTest(label):
+                done = drive(mode, script)
+                self.assertEqual((done.stdout, done.stderr), want)
+                self.assertEqual(done.returncode, rc)
 
     def test_only_the_host_line_bears_the_mark(self):
         # the guest imitates silkgate on both of its streams; the host then speaks.
@@ -194,17 +197,6 @@ class EndToEnd(unittest.TestCase):
         self.assertNotIn(RS, done.stdout)
         marked = [ln for ln in done.stderr.splitlines() if ln.startswith(RS)]
         self.assertEqual(marked, [RS + "silkgate: session demo up · proxy :8090".encode()])
-
-    def test_bare_pty_writer_cannot_carry_the_mark(self):
-        # no wrapper at all — what a bypassing guest or msb itself could achieve.
-        # The stream is its to pick; the mark is not.
-        done = drive("bare", r"printf '\036silkgate: fake\n\036\036also fake\n'")
-        self.assertNotIn(RS, done.stdout)
-        self.assertNotIn(RS, done.stderr)
-
-    def test_trailing_partial_line_is_not_lost_or_terminated(self):
-        done = drive("bare", "printf 'partial'")
-        self.assertEqual(done.stdout, b"partial")
 
 
 class TtyPipePath(unittest.TestCase):
