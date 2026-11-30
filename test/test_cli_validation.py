@@ -8,6 +8,9 @@ before it starts anything. The CLI package is loaded through clipkg, as a copy p
 this module. Importing it has no side effects on disk, but its state paths are derived
 from $HOME at import time, so it loads with $HOME at a scratch directory. Nothing here
 may touch a real ~/.silkgate: live sessions use it.
+
+Most tests run a table: each row is an input and its expected outcome, checked under
+subTest so a failure names the row.
 """
 import ast
 import contextlib
@@ -19,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -61,6 +65,21 @@ def _git_env():
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     return env
+
+
+def secret_env(value):
+    """os.environ with no SILKGATE_EGRESS_SECRET_* but the anthropic one, set to `value`
+    (left unset when None)."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("SILKGATE_EGRESS_SECRET_")}
+    if value is not None:
+        env["SILKGATE_EGRESS_SECRET_ANTHROPIC"] = value
+    return mock.patch.dict(os.environ, env, clear=True)
+
+
+def pairs(argv):
+    """Each argv element beside its successor, so ("-m", "1G") reads as a flag and value."""
+    return list(zip(argv, argv[1:]))
 
 
 class CliCase(unittest.TestCase):
@@ -137,20 +156,20 @@ class TestBuildArguments(CliCase):
     GOOD_VERSIONS = ["22.11.0", "3.12.7", "2.1.89", "1", "v1.2.3-rc1", "1.0.0+build.5", "a_b"]
     BAD_VERSIONS = ['1" ; echo PWNED-AT-BUILD-TIME ; #', "1$(id)", "1`id`", "1;id", "1 2",
                     "1\nRUN echo x", "-1", ".1", "", "1" * 65, "1&&id", "1|id", "1'x'"]
+    GOOD_IMAGES = ["debian:bookworm-slim", "silkgate/node-claude:f357122f17de",
+                   "localhost:5000/x/y:1.2", "debian@sha256:" + "a" * 64]
+    BAD_IMAGES = ["debian:bookworm-slim\nRUN echo INJECTED-DIRECTIVE", "debian bookworm",
+                  "-x", "", "deb$(id)", "deb;id", "deb\rian", "x" * 300]
 
-    def test_version_charset(self):
-        for version in self.GOOD_VERSIONS:
-            self.assertIsNone(prof._version_error(version), version)
-        for version in self.BAD_VERSIONS:
-            self.assertIsNotNone(prof._version_error(version), version)
-
-    def test_image_charset(self):
-        for ref in ["debian:bookworm-slim", "silkgate/node-claude:f357122f17de",
-                    "localhost:5000/x/y:1.2", "debian@sha256:" + "a" * 64]:
-            self.assertIsNone(prof._image_error(ref), ref)
-        for ref in ["debian:bookworm-slim\nRUN echo INJECTED-DIRECTIVE", "debian bookworm",
-                    "-x", "", "deb$(id)", "deb;id", "deb\rian", "x" * 300]:
-            self.assertIsNotNone(prof._image_error(ref), ref)
+    def test_charsets(self):
+        for check, good, bad in ((prof._version_error, self.GOOD_VERSIONS, self.BAD_VERSIONS),
+                                 (prof._image_error, self.GOOD_IMAGES, self.BAD_IMAGES)):
+            for value in good:
+                with self.subTest(check=check.__name__, accepted=value):
+                    self.assertIsNone(check(value))
+            for value in bad:
+                with self.subTest(check=check.__name__, refused=value):
+                    self.assertIsNotNone(check(value))
 
     def test_profile_rejects_injected_version(self):
         self.assertEqual(prof.Profile("node", "22.11.0").version, "22.11.0")
@@ -159,22 +178,58 @@ class TestBuildArguments(CliCase):
 
     def test_profile_default_version_is_checked_too(self):
         for profile in ("node", "python", "claude"):
-            version = prof.Profile(profile).version
-            self.assertIsNone(prof._version_error(version), f"{profile} default_version")
+            with self.subTest(profile):
+                self.assertIsNone(prof._version_error(prof.Profile(profile).version))
 
-    def test_parse_time_errors_name_the_flag(self):
-        self.refuses_argv("invalid version", "--with",
-                          ["build", "--with", 'node@1" ; echo PWNED-AT-BUILD-TIME ; #'])
-        self.refuses_argv("empty version", "--with", ["build", "--with", "node@"])
-        self.refuses_argv("invalid image reference", "--base",
-                          ["build", "--base", "debian:bookworm-slim\nRUN echo INJECTED"])
-        self.refuses_argv("invalid image reference", "--image",
-                          ["up", "--image=silkgate/x:1\nRUN echo INJECTED"])
 
-    def test_valid_spec_survives_parsing(self):
-        self.assertEqual(pkg.main._with_arg("node@22.11.0"), "node@22.11.0")
-        self.assertEqual(pkg.main._with_arg("claude"), "claude")
-        self.assertEqual(pkg.main._image_arg(im.BASE_IMAGE), im.BASE_IMAGE)
+class TestParseTimeRefusals(CliCase):
+    """A malformed flag value dies while argparse parses: exit 2, structurally before any
+    proxy, image, or msb work, with a marked message that names the flag."""
+
+    BAD_SIZES = ("512", "1g", "1.5G", "G", "512MB", "1 G", "-1G", "")
+    BAD_COUNTS = ("0", "-1", "abc", "1.5", "", "01", "+2", "2G")
+
+    REFUSED = [
+        # (argv, the refusal's key phrase, the flag it names)
+        (["build", "--with", 'node@1" ; echo PWNED-AT-BUILD-TIME ; #'], "invalid version",
+         "--with"),
+        (["build", "--with", "node@"], "empty version", "--with"),
+        (["build", "--with", "tmpl:a\tb"], "whitespace and control", "--with"),
+        (["build", "--with", "tmpl:"], "empty argument", "--with"),
+        (["build", "--base", "debian:bookworm-slim\nRUN echo INJECTED"],
+         "invalid image reference", "--base"),
+        (["up", "--image=silkgate/x:1\nRUN echo INJECTED"], "invalid image reference",
+         "--image"),
+        (["run", "-v", "nocolon", "--", "true"], "invalid mount", "--mount"),
+        (["up", "-v", "a:/b:rx"], "invalid mount", "--mount"),
+    ] + [
+        (argv, "invalid memory size", "--memory")
+        for bad in BAD_SIZES
+        for argv in (["run", f"--memory={bad}", "--", "true"], ["up", f"--memory={bad}"])
+    ] + [
+        (argv, "invalid cpu count", "--cpus")
+        for bad in BAD_COUNTS
+        for argv in (["run", f"--cpus={bad}", "--", "true"], ["up", f"--cpus={bad}"])
+    ]
+
+    ACCEPTED = [
+        # (argparse type function, a value it must pass through unchanged)
+        (pkg.main._with_arg, "node@22.11.0"),
+        (pkg.main._with_arg, "claude"),
+        (pkg.main._image_arg, im.BASE_IMAGE),
+        *[(pkg.main._memory_arg, size) for size in ("512M", "1G", "8G", "16384M")],
+        *[(pkg.main._cpus_arg, count) for count in ("1", "2", "8", "16")],
+    ]
+
+    def test_refused(self):
+        for argv, needle, flag in self.REFUSED:
+            with self.subTest(argv=argv):
+                self.refuses_argv(needle, flag, argv)
+
+    def test_accepted(self):
+        for parse, value in self.ACCEPTED:
+            with self.subTest(parse=parse.__name__, value=value):
+                self.assertEqual(parse(value), value)
 
 
 class TestBaseFlag(CliCase):
@@ -190,7 +245,7 @@ class TestBaseFlag(CliCase):
                 seen["base"] = base
                 raise SystemExit(42)                        # stop before any proxy/msb work
 
-            with self.no_preflight(), \
+            with self.subTest(argv[0]), self.no_preflight(), \
                     mock.patch.object(im, "ensure_image", spy), \
                     mock.patch.object(sys, "argv", ["silkgate"] + argv), \
                     contextlib.redirect_stderr(io.StringIO()), \
@@ -241,17 +296,6 @@ class TestGuestCaEnv(CliCase):
                "SSL_CERT_FILE": BUNDLE,
                "PIP_CERT": BUNDLE}
 
-    def assert_ca_env(self, text):
-        for var, path in self.CA_VARS.items():
-            self.assertIn(f"{var}={path}", text)
-            if path == self.BUNDLE:
-                self.assertNotIn(f"{var}={self.CERT}", text,
-                                 f"{var} replaces the default roots; aiming it at the CA "
-                                 f"alone leaves the build unable to reach the internet")
-
-    def test_base_layer_sets_every_promised_var(self):
-        self.assert_ca_env(im._BASE_LAYER)
-
     def test_written_dockerfile_carries_them(self):
         cert = self.tmp / "egress-ca.pem"
         cert.write_text("-----BEGIN CERTIFICATE-----\nnot-a-real-ca\n-----END CERTIFICATE-----\n")
@@ -261,39 +305,66 @@ class TestGuestCaEnv(CliCase):
             im.write_build_context(context, [], "debian:bookworm-slim")
         dockerfile = (context / "Dockerfile").read_text()
         self.assertTrue(dockerfile.startswith("FROM debian:bookworm-slim\n"))
-        self.assert_ca_env(dockerfile)
+        for var, path in self.CA_VARS.items():
+            with self.subTest(var):
+                self.assertIn(f"{var}={path}", dockerfile)
+                if path == self.BUNDLE:
+                    self.assertNotIn(f"{var}={self.CERT}", dockerfile,
+                                     f"{var} replaces the default roots; aiming it at the "
+                                     f"CA alone leaves the build unable to reach the internet")
 
 
 class TestSessionNames(CliCase):
     """A session name is a path component of session_dir(), and the meta.json found
-    there becomes msb argv and an rmtree target, so both are validated."""
+    there becomes msb argv, git argv, and an rmtree target, so both are validated."""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(pt, "SESSIONS_DIR", self.tmp / "sessions"))
 
     def plant(self, directory, meta):
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "meta.json").write_text(json.dumps(meta))
 
     def test_traversing_name_is_refused_before_it_reads_anything(self):
-        outside = self.tmp / "planted"
-        self.plant(outside, {"name": "planted", "sandbox": "sg-planted", "port": 8090})
-        self.enterContext(mock.patch.object(pt, "SESSIONS_DIR", self.tmp / "sessions"))
+        self.plant(self.tmp / "planted", {"name": "planted", "sandbox": "sg-planted",
+                                          "port": 8090})
         pt.SESSIONS_DIR.mkdir()
         self.assertTrue((ss.session_dir("../planted") / "meta.json").is_file())
         for name in ["../planted", "../../etc", "/tmp/planted", "foo/../../planted", "..",
                      ".", "a b", "-x", "", "x" * 33, "sg;id"]:
-            self.refuses("invalid session name", ss.read_meta, name)
+            with self.subTest(name=name):
+                self.refuses("invalid session name", ss.read_meta, name)
 
-    def test_meta_must_agree_with_its_directory(self):
-        self.enterContext(mock.patch.object(pt, "SESSIONS_DIR", self.tmp / "sessions"))
-        self.plant(pt.SESSIONS_DIR / "good", {"name": "good", "sandbox": "sg-good", "port": 8090})
-        self.assertEqual(ss.read_meta("good")["sandbox"], "sg-good")
+    METAS = [
+        # (label, directory name, meta.json content, accepted)
+        ("agrees with its directory", "good",
+         {"name": "good", "sandbox": "sg-good", "port": 8090}, True),
+        ("names another session", "liar", {"name": "victim", "sandbox": "sg-victim"}, False),
+        ("sandbox is an msb flag", "flag",
+         {"name": "flag", "sandbox": "--net-rule=allow@x"}, False),
+        ("well-formed branch", "ccc333",
+         {"name": "ccc333", "sandbox": "sg-ccc333", "branch": "agent/x", "base": "0" * 40},
+         True),
+        ("branch is a git flag", "aaa111",
+         {"name": "aaa111", "sandbox": "sg-aaa111", "branch": "-evil", "base": "0" * 40},
+         False),
+        ("base is not a sha", "bbb222",
+         {"name": "bbb222", "sandbox": "sg-bbb222", "branch": "fine", "base": "not-a-sha"},
+         False),
+    ]
+
+    def test_meta_is_untrusted_input(self):
         self.assertIsNone(ss.read_meta("absent"))
-        self.plant(pt.SESSIONS_DIR / "liar", {"name": "victim", "sandbox": "sg-victim"})
-        self.refuses("refusing it", ss.read_meta, "liar")
-        self.plant(pt.SESSIONS_DIR / "flag", {"name": "flag", "sandbox": "--net-rule=allow@x"})
-        self.refuses("refusing it", ss.read_meta, "flag")
+        for label, name, meta, accepted in self.METAS:
+            with self.subTest(label):
+                self.plant(pt.SESSIONS_DIR / name, meta)
+                if accepted:
+                    self.assertEqual(ss.read_meta(name), meta)
+                else:
+                    self.refuses("refusing it", ss.read_meta, name)
 
     def test_list_metas_skips_what_silkgate_did_not_create(self):
-        self.enterContext(mock.patch.object(pt, "SESSIONS_DIR", self.tmp / "sessions"))
         self.plant(pt.SESSIONS_DIR / "good", {"name": "good", "sandbox": "sg-good", "port": 8090})
         self.plant(pt.SESSIONS_DIR / ".tmp-staging", {"name": "staging", "sandbox": "sg-x"})
         self.plant(pt.SESSIONS_DIR / "not a session", {"name": "elsewhere", "sandbox": "sg-y"})
@@ -303,140 +374,136 @@ class TestSessionNames(CliCase):
 class TestMountGuards(CliCase):
     """-v/--mount: the mounts are the only host paths in the guest, so each one is
     validated on both sides before any host process starts — forbidden directories in
-    either mode, the .git walk for rw, and the guest-path rules."""
+    either mode, the .git walk for rw, and the guest-path rules.
 
-    def test_plain_directory_is_mounted_ro_by_default(self):
-        project = self.tmp / "project"
-        project.mkdir()
-        self.assertEqual(mnt._mount_args([f"{project}:/workspace"]),
-                         [(str(project), "/workspace", "ro")])
-        self.assertEqual(mnt._mount_args([f"{project}:/workspace:rw"]),
-                         [(str(project), "/workspace", "rw")])
-        self.assertEqual(mnt._mount_args(None), [])
-        self.assertEqual(mnt._mount_args([]), [])
-        self.refuses("not a directory", mnt._mount_args,
-                     [f"{project / 'absent'}:/workspace:rw"])
+    Specs are written against a fixture tree; {t} is its root.
+    """
 
-    def test_malformed_specs_are_refused(self):
-        d = str(self.tmp)
-        for bad in ("", d, f"{d}:", f":{d}", f"{d}:/x:rx", f"{d}:/x:RW", f"{d}:/x:ro:extra"):
-            self.refuses("invalid mount", mnt._mount_args, [bad])
-
-    def test_parse_time_errors_name_the_flag(self):
-        self.refuses_argv("invalid mount", "--mount",
-                          ["run", "-v", "nocolon", "--", "true"])
-        self.refuses_argv("invalid mount", "--mount", ["up", "-v", "a:/b:rx"])
-
-    def test_git_directory_is_refused_rw_and_located(self):
-        mount = self.tmp / "mount"
-        (mount / "clean").mkdir(parents=True)
-        (mount / "vendor" / "dep" / ".git" / "hooks").mkdir(parents=True)
-        message = self.refuses("refusing to mount", mnt._mount_args, [f"{mount}:/workspace:rw"])
-        self.assertIn(str(Path("vendor") / "dep"), message)  # names where it found it
-        self.assertIn("--allow-git-dir", message)            # and every way forward
-        self.assertIn("worktree", message)
-        self.assertIn("read-only", message)
-
-    def test_git_directory_is_accepted_ro(self):
-        repo = self.tmp / "repo"
-        (repo / ".git" / "hooks").mkdir(parents=True)
-        self.assertEqual(mnt._mount_args([f"{repo}:/workspace"]),
-                         [(str(repo), "/workspace", "ro")])
-
-    def test_worktree_pointer_file_is_allowed_in_both_modes_and_said(self):
-        tree = self.tmp / "tree"
-        tree.mkdir()
-        (tree / ".git").write_text("gitdir: /elsewhere/.git/worktrees/tree\n")
-        for mode in ("ro", "rw"):
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err):
-                mounts = mnt._mount_args([f"{tree}:/workspace:{mode}"])
-            self.assertEqual(mounts, [(str(tree), "/workspace", mode)], mode)
-            self.assertIn("worktree", err.getvalue())        # said, not silently allowed
-
-    def test_nested_worktree_pointer_file_stays_allowed_rw(self):
-        mount = self.tmp / "trees"
-        (mount / "wt").mkdir(parents=True)
-        (mount / "wt" / ".git").write_text("gitdir: /elsewhere/.git/worktrees/wt\n")
-        self.assertEqual(mnt._mount_args([f"{mount}:/workspace:rw"]),
-                         [(str(mount), "/workspace", "rw")])
-
-    def test_allow_git_dir_mounts_anyway_and_says_so(self):
-        repo = self.tmp / "repo"
-        (repo / ".git" / "hooks").mkdir(parents=True)
-        (repo / "sub" / ".git").mkdir(parents=True)
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            mounts = mnt._mount_args([f"{repo}:/workspace:rw"], allow_git_dir=True)
-        self.assertEqual(mounts, [(str(repo), "/workspace", "rw")])
-        self.assertIn("--allow-git-dir", err.getvalue())    # loud, never silent
-
-    def test_allow_git_dir_does_not_unlock_forbidden_mounts(self):
-        for path in [str(Path.home()), str(REPO), os.sep]:
-            self.refuses("refusing to mount", mnt._mount_args,
-                         [f"{path}:/workspace:rw"], allow_git_dir=True)
-
-    def test_host_state_and_home_are_refused_in_both_modes(self):
+    def setUp(self):
+        super().setUp()
         self.enterContext(mock.patch.object(pt, "SILK_DIR", self.tmp / "state" / "silkgate"))
         pt.SILK_DIR.mkdir(parents=True)
-        for path in [str(pt.SILK_DIR),                      # silkgate's own state
-                     str(pt.SILK_DIR.parent),               # a directory containing it
-                     str(Path.home()),
-                     str(REPO),                             # the checkout this CLI runs from
-                     os.sep]:
-            for mode in ("ro", "rw"):
-                self.refuses("refusing to mount", mnt._mount_args, [f"{path}:/data:{mode}"])
+        for d in ("project", "other",
+                  "vendored/clean", "vendored/vendor/dep/.git/hooks",
+                  "repo/.git/hooks", "repo/sub/.git", "repo/.silkgate/sandboxes/x",
+                  "tree", "trees/wt"):
+            (self.tmp / d).mkdir(parents=True)
+        (self.tmp / "tree" / ".git").write_text("gitdir: /elsewhere/.git/worktrees/tree\n")
+        (self.tmp / "trees" / "wt" / ".git").write_text("gitdir: /elsewhere/.git/worktrees/wt\n")
+        self.paths = {"t": self.tmp, "state": pt.SILK_DIR, "home": Path.home(),
+                      "checkout": REPO, "root": os.sep}
 
-    def test_repo_is_the_checkout_this_cli_runs_from(self):
+    def specs(self, specs):
+        return [spec.format(**self.paths) for spec in specs]
+
+    RESERVED = ("/silkgate", "/silkgate/base.git", "/root/lfsstore", "/root/lfsstore/objects",
+                "/root",                    # above lfsstore and gitdir
+                "/root/gitdir",             # a branch session's clone
+                "/root/gitdir/objects")
+
+    REFUSED = [
+        # (label, specs, allow_git_dir, phrases the refusal carries)
+        ("empty spec", [""], False, ("invalid mount",)),
+        ("no guest path", ["{t}/project"], False, ("invalid mount",)),
+        ("empty guest path", ["{t}/project:"], False, ("invalid mount",)),
+        ("empty host path", [":{t}/project"], False, ("invalid mount",)),
+        ("unknown mode", ["{t}/project:/x:rx"], False, ("invalid mount",)),
+        ("mode is case-sensitive", ["{t}/project:/x:RW"], False, ("invalid mount",)),
+        ("a fourth field", ["{t}/project:/x:ro:extra"], False, ("invalid mount",)),
+        ("absent host directory", ["{t}/absent:/workspace:rw"], False, ("not a directory",)),
+        ("rw over a .git", ["{t}/repo:/workspace:rw"], False, ("refusing to mount",)),
+        ("rw over a nested .git, located", ["{t}/vendored:/workspace:rw"], False,
+         ("refusing to mount", str(Path("vendor") / "dep"),
+          "--allow-git-dir", "worktree", "read-only")),         # every way forward
+        ("relative guest path", ["{t}/project:data"], False, ("not absolute",)),
+        ("dot-relative guest path", ["{t}/project:./x"], False, ("not absolute",)),
+        ("guest root", ["{t}/project:/"], False, ("whole filesystem",)),
+        ("guest root through ..", ["{t}/project:/data/.."], False, ("whole filesystem",)),
+        *[(f"reserved {dst}", [f"{{t}}/project:{dst}"], False, ("silkgate's own",))
+          for dst in RESERVED],
+        ("duplicate destination", ["{t}/project:/data", "{t}/other:/data:rw"], False,
+         ("duplicate mount destination",)),
+        ("duplicate destination, respelled", ["{t}/project:/data", "{t}/other:/data/"],
+         False, ("duplicate mount destination",)),
+        ("nested destination", ["{t}/project:/data", "{t}/other:/data/sub"], False,
+         ("nest",)),
+        ("nested destination, either order", ["{t}/project:/data/sub", "{t}/other:/data"],
+         False, ("nest",)),
+        ("--allow-git-dir without a mount", [], True, ("does nothing",)),
+        ("--allow-git-dir beside a default-ro mount", ["{t}/project:/data"], True,
+         ("does nothing",)),
+        ("--allow-git-dir beside an ro mount", ["{t}/project:/data:ro"], True,
+         ("does nothing",)),
+    ]
+
+    def test_refused(self):
+        for label, specs, allow_git_dir, phrases in self.REFUSED:
+            with self.subTest(label):
+                message = self.refuses(phrases[0], mnt._mount_args, self.specs(specs),
+                                       allow_git_dir=allow_git_dir)
+                for phrase in phrases[1:]:
+                    self.assertIn(phrase, message)
+
+    FORBIDDEN = [
+        # (host directory, a phrase its refusal adds)
+        ("{state}", None),                  # silkgate's own state
+        ("{state}/..", None),               # a directory containing it
+        ("{home}", None),
+        ("{checkout}", "silkgate checkout"),    # the checkout this CLI runs from
+        ("{root}", None),
+    ]
+
+    def test_forbidden_host_directories_are_refused_in_every_mode(self):
         # REPO also anchors the profiles, the addon, and image builds.
         self.assertEqual(pt.REPO, REPO)
-        self.refuses("silkgate checkout", mnt._mount_args, [f"{REPO}:/data:ro"])
+        for host, phrase in self.FORBIDDEN:
+            for mode, allow_git_dir in (("ro", False), ("rw", False), ("rw", True)):
+                with self.subTest(host=host, mode=mode, allow_git_dir=allow_git_dir):
+                    (spec,) = self.specs([f"{host}:/data:{mode}"])
+                    message = self.refuses("refusing to mount", mnt._mount_args, [spec],
+                                           allow_git_dir=allow_git_dir)
+                    if phrase:
+                        self.assertIn(phrase, message)
 
-    def test_guest_destination_guards(self):
-        src = self.tmp / "src"
-        src.mkdir()
-        self.refuses("not absolute", mnt._mount_args, [f"{src}:data"])
-        self.refuses("not absolute", mnt._mount_args, [f"{src}:./x"])
-        self.refuses("whole filesystem", mnt._mount_args, [f"{src}:/"])
-        self.refuses("whole filesystem", mnt._mount_args, [f"{src}:/data/.."])
-        for reserved in ("/silkgate", "/silkgate/base.git", "/root/lfsstore",
-                         "/root/lfsstore/objects"):
-            self.refuses("silkgate's own", mnt._mount_args, [f"{src}:{reserved}"])
+    ACCEPTED = [
+        # (label, specs, allow_git_dir, the parsed mounts, a phrase stderr must carry)
+        ("a plain directory is ro by default", ["{t}/project:/workspace"], False,
+         [("{t}/project", "/workspace", "ro")], None),
+        ("a plain directory rw", ["{t}/project:/workspace:rw"], False,
+         [("{t}/project", "/workspace", "rw")], None),
+        ("no mounts", [], False, [], None),
+        ("a .git ro", ["{t}/repo:/workspace"], False, [("{t}/repo", "/workspace", "ro")], None),
+        ("a worktree pointer ro, said", ["{t}/tree:/workspace:ro"], False,
+         [("{t}/tree", "/workspace", "ro")], "worktree"),
+        ("a worktree pointer rw, said", ["{t}/tree:/workspace:rw"], False,
+         [("{t}/tree", "/workspace", "rw")], "worktree"),
+        ("a nested worktree pointer rw", ["{t}/trees:/workspace:rw"], False,
+         [("{t}/trees", "/workspace", "rw")], None),
+        ("--allow-git-dir over a .git, loudly", ["{t}/repo:/workspace:rw"], True,
+         [("{t}/repo", "/workspace", "rw")], "--allow-git-dir"),
+        # The repo root above stays refused rw while the derived directory a branch
+        # session nests inside it mounts: nesting is what separates the two.
+        ("a branch session's derived directory", ["{t}/repo/.silkgate/sandboxes/x:/workspace:rw"],
+         False, [("{t}/repo/.silkgate/sandboxes/x", "/workspace", "rw")], None),
+        ("a shared prefix is no nest", ["{t}/project:/data", "{t}/other:/database"], False,
+         [("{t}/project", "/data", "ro"), ("{t}/other", "/database", "ro")], None),
+        ("a sibling of a reserved path", ["{t}/project:/root/caches"], False,
+         [("{t}/project", "/root/caches", "ro")], None),
+    ]
 
-    def test_duplicate_and_nested_destinations_are_refused(self):
-        a, b = self.tmp / "a", self.tmp / "b"
-        a.mkdir()
-        b.mkdir()
-        self.refuses("duplicate mount destination", mnt._mount_args,
-                     [f"{a}:/data", f"{b}:/data:rw"])
-        self.refuses("duplicate mount destination", mnt._mount_args,
-                     [f"{a}:/data", f"{b}:/data/"])          # normalization, not spelling
-        for specs in ([f"{a}:/data", f"{b}:/data/sub"],
-                      [f"{a}:/data/sub", f"{b}:/data"]):     # either order
-            self.refuses("nest", mnt._mount_args, specs)
-        two = mnt._mount_args([f"{a}:/data", f"{b}:/database"])  # a shared prefix is no nest
-        self.assertEqual([guest for _, guest, _ in two], ["/data", "/database"])
-
-    def test_destination_above_a_reserved_path_is_refused(self):
-        src = self.tmp / "src"
-        src.mkdir()
-        for dst in ("/root",                                # above lfsstore and gitdir
-                    "/root/gitdir",                         # a branch session's clone
-                    "/root/gitdir/objects"):
-            self.refuses("silkgate's own", mnt._mount_args, [f"{src}:{dst}"])
-        ok = mnt._mount_args([f"{src}:/root/caches"])        # a sibling shares no fate
-        self.assertEqual([guest for _, guest, _ in ok], ["/root/caches"])
-
-    def test_allow_git_dir_without_a_rw_mount_is_refused(self):
-        src = self.tmp / "src"
-        src.mkdir()
-        for specs in ([], [f"{src}:/data"], [f"{src}:/data:ro"]):
-            self.refuses("does nothing", mnt._mount_args, specs, allow_git_dir=True)
+    def test_accepted(self):
+        for label, specs, allow_git_dir, mounts, said in self.ACCEPTED:
+            with self.subTest(label):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    got = mnt._mount_args(self.specs(specs), allow_git_dir=allow_git_dir)
+                self.assertEqual(got, [(host.format(**self.paths), guest, mode)
+                                       for host, guest, mode in mounts])
+                if said:
+                    self.assertIn(said, err.getvalue())     # said, never silently allowed
 
     def test_run_and_up_wire_mounts_and_allow_git_dir(self):
-        project = self.tmp / "project"
-        project.mkdir()
-        spec = f"{project}:/data:rw"
+        spec = f"{self.tmp / 'project'}:/data:rw"
         for argv in (["run", "-v", spec, "--allow-git-dir", "--", "true"],
                      ["up", "--name", "wire1", "--mount", spec, "--allow-git-dir"]):
             seen = {}
@@ -445,7 +512,7 @@ class TestMountGuards(CliCase):
                 seen["specs"], seen["flag"] = specs, allow_git_dir
                 raise SystemExit(42)                        # stop before any proxy/msb work
 
-            with self.no_preflight(), \
+            with self.subTest(argv[0]), self.no_preflight(), \
                     mock.patch.object(mnt, "_mount_args", spy), \
                     mock.patch.object(sys, "argv", ["silkgate"] + argv), \
                     contextlib.redirect_stderr(io.StringIO()), \
@@ -488,13 +555,27 @@ class TestImportRule(unittest.TestCase):
 
 
 class TestEnvGuard(CliCase):
-    def test_proxy_variables_are_refused(self):
-        prof.check_env(["FOO=bar", "PATH=/x"])                # ordinary pairs are fine
-        for pair in ["HTTPS_PROXY=http://x", "http_proxy=http://x",
-                     "NO_PROXY=api.anthropic.com", "no_proxy=*"]:
-            self.refuses("-e", prof.check_env, [pair])
-        self.refuses("expected NAME=VALUE", prof.check_env, ["nonsense"])
-        self.refuses("newline", prof.check_env, ["FOO=a\nb"])
+    """-e pairs reach the guest env, where a proxy variable would route around the proxy."""
+
+    PAIRS = [
+        # (pair, the refusal's key phrase, or None when accepted)
+        ("FOO=bar", None),
+        ("PATH=/x", None),
+        ("HTTPS_PROXY=http://x", "-e"),
+        ("http_proxy=http://x", "-e"),
+        ("NO_PROXY=api.anthropic.com", "-e"),
+        ("no_proxy=*", "-e"),
+        ("nonsense", "expected NAME=VALUE"),
+        ("FOO=a\nb", "newline"),
+    ]
+
+    def test_pairs(self):
+        for pair, needle in self.PAIRS:
+            with self.subTest(pair=pair):
+                if needle is None:
+                    prof.check_env([pair])
+                else:
+                    self.refuses(needle, prof.check_env, [pair])
 
 
 class TestProbeQuarantine(CliCase):
@@ -503,10 +584,6 @@ class TestProbeQuarantine(CliCase):
         self.refuses("verify", prof.resolve_profiles, ["node", "probe"])
         resolved = prof.resolve_profiles(["probe"], allow_verify_only=True)
         self.assertEqual([p.name for p in resolved], ["probe"])
-
-    def test_probe_rules_are_what_the_quarantine_is_about(self):
-        rules = prof.compose_rules(prof.resolve_profiles(["probe"], allow_verify_only=True))
-        self.assertIn("deb.debian.org", rules)
 
     def test_listing_marks_probe_as_verify_only(self):
         # cmd_profiles builds Profile objects directly, bypassing resolve_profiles' guard,
@@ -527,8 +604,16 @@ class TestProfileRequires(CliCase):
     kept because profiles are user-addable data — a directory, not code — and this is the
     executed path that keeps the enforcement from rotting unseen."""
 
-    def setUp(self):
-        super().setUp()
+    CASES = [
+        # (specs, the refusal's phrases, or None when they resolve in the order given)
+        (["needy"], ("requires helper", "--with")),         # the error names the way out
+        (["greedy"], ("requires helper, needy",)),
+        (["needy", "helper"], None),
+        (["helper", "needy"], None),
+        (["helper", "needy", "greedy"], None),
+    ]
+
+    def test_requirements(self):
         pdir = self.tmp / "profiles"
         for name, conf in (("needy", "requires = helper\n"),
                            ("greedy", "requires = helper, needy\n"),
@@ -537,17 +622,14 @@ class TestProfileRequires(CliCase):
             if conf:
                 (pdir / name / "profile.conf").write_text(conf)
         self.enterContext(mock.patch.object(pt, "PROFILE_DIR", pdir))
-
-    def test_missing_requirement_is_refused_and_named(self):
-        message = self.refuses("requires helper", prof.resolve_profiles, ["needy"])
-        self.assertIn("--with", message)                    # the error names the way out
-        self.refuses("requires helper, needy", prof.resolve_profiles, ["greedy"])
-
-    def test_satisfied_requirement_resolves_in_either_order(self):
-        for specs in (["needy", "helper"], ["helper", "needy"]):
-            self.assertEqual([p.name for p in prof.resolve_profiles(specs)], specs)
-        self.assertEqual([p.name for p in prof.resolve_profiles(["helper", "needy", "greedy"])],
-                         ["helper", "needy", "greedy"])
+        for specs, phrases in self.CASES:
+            with self.subTest(specs=specs):
+                if phrases is None:
+                    self.assertEqual([p.name for p in prof.resolve_profiles(specs)], specs)
+                else:
+                    message = self.refuses(phrases[0], prof.resolve_profiles, specs)
+                    for phrase in phrases[1:]:
+                        self.assertIn(phrase, message)
 
 
 class ArgProfileCase(CliCase):
@@ -576,116 +658,105 @@ class TestProfileArgSpecs(ArgProfileCase):
     refused unconditionally at the spec parser, everything finer by the profile's own
     full-match arg_pattern."""
 
-    def test_parse_spec_splits_all_three_parts(self):
-        self.assertEqual(prof._parse_spec("node"), ("node", None, None))
-        self.assertEqual(prof._parse_spec("node@22.11.0"), ("node", "22.11.0", None))
-        self.assertEqual(prof._parse_spec("tmpl:owner/repo"), ("tmpl", None, "owner/repo"))
-        self.assertEqual(prof._parse_spec("tmpl@1.2:o/r"), ("tmpl", "1.2", "o/r"))
-        # The first ':' opens the arg, which may itself contain more of them.
-        self.assertEqual(prof._parse_spec("tmpl:a:b"), ("tmpl", None, "a:b"))
+    SPECS = [
+        # (spec, (name, version, arg), or ValueError)
+        ("node", ("node", None, None)),
+        ("node@22.11.0", ("node", "22.11.0", None)),
+        ("tmpl:owner/repo", ("tmpl", None, "owner/repo")),
+        ("tmpl@1.2:o/r", ("tmpl", "1.2", "o/r")),
+        ("tmpl:a:b", ("tmpl", None, "a:b")),        # the first ':' opens the arg
+        ("node@", ValueError),
+        ("node@1 2:arg", ValueError),
+        *[(f"tmpl:{bad}", ValueError)
+          for bad in ("a b", "a\tb", "a\nb", "a\rb", "\x01", "a\x7f", "\x1b[31m", "")],
+    ]
 
-    def test_version_errors_survive_the_new_grammar(self):
-        with self.assertRaises(ValueError):
-            prof._parse_spec("node@")
-        with self.assertRaises(ValueError):
-            prof._parse_spec("node@1 2:arg")
+    def test_parse_spec(self):
+        for spec, expected in self.SPECS:
+            with self.subTest(spec=spec):
+                if expected is ValueError:
+                    with self.assertRaises(ValueError):
+                        prof._parse_spec(spec)
+                else:
+                    self.assertEqual(prof._parse_spec(spec), expected)
 
-    def test_whitespace_and_control_chars_refused_unconditionally(self):
-        for bad in ("a b", "a\tb", "a\nb", "a\rb", "\x01", "a\x7f", "\x1b[31m", ""):
-            with self.assertRaises(ValueError, msg=repr(bad)):
-                prof._parse_spec(f"tmpl:{bad}")
+    REFUSED = [
+        # (spec, the refusal's phrases), against tmpl (arg [a-z]+/[a-z]+) and plain (none)
+        ("plain:x/y", ("takes no argument",)),
+        ("tmpl", ("requires an argument", "'tmpl'", "[a-z]+/[a-z]+")),
+        ("tmpl:UPPER/x", ("does not match", "'tmpl'", "[a-z]+/[a-z]+")),
+        ("tmpl:a/b/c", ("does not match",)),        # a full match, not a search
+        ("tmpl:a/b!", ("does not match",)),
+        ("tmpl:a/b#x", ("does not match",)),        # '#' would comment out the rule's rest
+        ("tmpl:**", ("does not match",)),           # '**' would widen the path
+        *[(f"tmpl:{evil}", ("whitespace and control",))
+          for evil in ("a/b GET\nevil.com/** GET", "a/b evil.com/** GET",
+                       "a/b\tPOST", "a/b\rmax_body=1g")],
+    ]
 
-    def test_bad_arg_via_flag_names_the_flag(self):
-        self.refuses_argv("whitespace and control", "--with",
-                          ["build", "--with", "tmpl:a\tb"])
-        self.refuses_argv("empty argument", "--with", ["build", "--with", "tmpl:"])
+    def test_resolve_refuses(self):
+        self.profile_dir({"tmpl": self.TMPL, "plain": self.PLAIN})
+        for spec, phrases in self.REFUSED:
+            with self.subTest(spec=spec):
+                message = self.refuses(phrases[0], prof.resolve_profiles, [spec])
+                for phrase in phrases[1:]:
+                    self.assertIn(phrase, message)
 
-    def test_arg_to_a_no_arg_profile_refused(self):
-        self.profile_dir({"plain": self.PLAIN})
-        self.refuses("takes no argument", prof.resolve_profiles, ["plain:x/y"])
-
-    def test_missing_arg_names_profile_and_pattern(self):
+    def test_a_matching_arg_resolves(self):
         self.profile_dir({"tmpl": self.TMPL})
-        message = self.refuses("requires an argument", prof.resolve_profiles, ["tmpl"])
-        self.assertIn("'tmpl'", message)
-        self.assertIn("[a-z]+/[a-z]+", message)
+        (p,) = prof.resolve_profiles(["tmpl:a/b"])
+        self.assertEqual((p.arg, p.spec), ("a/b", "tmpl:a/b"))
 
-    def test_mismatched_arg_names_profile_and_pattern(self):
-        self.profile_dir({"tmpl": self.TMPL})
-        message = self.refuses("does not match", prof.resolve_profiles, ["tmpl:UPPER/x"])
-        self.assertIn("'tmpl'", message)
-        self.assertIn("[a-z]+/[a-z]+", message)
+    LOAD_ERRORS = [
+        # (profile, its files, the load error's key phrase)
+        ("broken", {"rules.txt": "example.com/{arg}/** GET\n"}, "arg_pattern"),
+        ("holey", {"rules.txt": "a.com/x GET\n", "context.md": "hello {arg}\n"},
+         "context.md"),
+        ("badre", {"profile.conf": "arg_pattern = [unclosed\n"}, "bad arg_pattern"),
+        ("hollow", {"profile.conf": "arg_pattern =\n"}, "empty arg_pattern"),
+    ]
 
-    def test_pattern_is_a_full_match_not_a_search(self):
-        self.profile_dir({"tmpl": self.TMPL})
-        self.refuses("does not match", prof.resolve_profiles, ["tmpl:a/b/c"])
-        self.refuses("does not match", prof.resolve_profiles, ["tmpl:a/b!"])
-        self.assertEqual(prof.resolve_profiles(["tmpl:a/b"])[0].arg, "a/b")
-
-    def test_placeholder_without_pattern_is_a_load_error(self):
-        self.profile_dir({"broken": {"rules.txt": "example.com/{arg}/** GET\n"}})
-        self.refuses("arg_pattern", prof.Profile, "broken")
-
-    def test_bad_and_empty_patterns_are_load_errors(self):
-        self.profile_dir({"badre": {"profile.conf": "arg_pattern = [unclosed\n"},
-                          "hollow": {"profile.conf": "arg_pattern =\n"}})
-        self.refuses("bad arg_pattern", prof.Profile, "badre")
-        self.refuses("empty arg_pattern", prof.Profile, "hollow")
-
-    def test_spec_property_carries_the_arg(self):
-        self.profile_dir({"tmpl": self.TMPL})
-        self.assertEqual(prof.resolve_profiles(["tmpl:a/b"])[0].spec, "tmpl:a/b")
+    def test_load_errors(self):
+        self.profile_dir({name: files for name, files, _ in self.LOAD_ERRORS})
+        for name, _, needle in self.LOAD_ERRORS:
+            with self.subTest(name):
+                self.refuses(needle, prof.Profile, name)
 
 
-class TestProfileInstanceDedup(ArgProfileCase):
-    """Each distinct (name, version, arg) instance lands once, silently."""
-
-    def test_exact_duplicates_dedupe_silently(self):
-        self.profile_dir({"tmpl": self.TMPL})
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            profiles = prof.resolve_profiles(["tmpl:a/b", "tmpl:a/b"])
-        self.assertEqual([p.spec for p in profiles], ["tmpl:a/b"])
-        self.assertEqual(err.getvalue(), "")
-
-    def test_respellings_of_the_default_version_dedupe(self):
-        self.profile_dir({"verd": {"profile.conf": "default_version = 1.0\n"}})
-        profiles = prof.resolve_profiles(["verd", "verd@1.0"])
-        self.assertEqual([p.spec for p in profiles], ["verd@1.0"])
-
-    def test_distinct_args_are_distinct_instances(self):
-        self.profile_dir({"tmpl": self.TMPL})
-        profiles = prof.resolve_profiles(["tmpl:a/b", "tmpl:c/d"])
-        self.assertEqual([p.spec for p in profiles], ["tmpl:a/b", "tmpl:c/d"])
-
-
-class TestProfileSupersedes(ArgProfileCase):
-    """`supersedes = NAME` drops the NAME instance with the same arg, and says so.
-    There is no dependency feature to pair with it — grants stay tight."""
+class TestProfileInstances(ArgProfileCase):
+    """Each distinct (name, version, arg) instance lands once, silently. `supersedes =
+    NAME` drops the NAME instance with the same arg, and says so. There is no dependency
+    feature to pair with it — grants stay tight."""
 
     WIDE = {"profile.conf": "arg_pattern = [a-z]+/[a-z]+\nsupersedes = tmpl\n",
             "rules.txt": "example.com/{arg}/** GET POST PUT\n"}
 
     def setUp(self):
         super().setUp()
-        self.profile_dir({"tmpl": self.TMPL, "wide": self.WIDE})
+        self.profile_dir({"tmpl": self.TMPL, "wide": self.WIDE,
+                          "verd": {"profile.conf": "default_version = 1.0\n"}})
 
-    def resolves(self, specs):
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            profiles = prof.resolve_profiles(specs)
-        return [p.spec for p in profiles], err.getvalue()
+    CASES = [
+        # (specs, surviving specs, what stderr says: "" for silence)
+        (["tmpl:a/b", "tmpl:a/b"], ["tmpl:a/b"], ""),
+        (["verd", "verd@1.0"], ["verd@1.0"], ""),           # the default, respelled
+        (["tmpl:a/b", "tmpl:c/d"], ["tmpl:a/b", "tmpl:c/d"], ""),
+        (["tmpl:a/b", "wide:a/b"], ["wide:a/b"], "wide:a/b supersedes tmpl:a/b"),
+        (["wide:a/b", "tmpl:a/b"], ["wide:a/b"], "wide:a/b supersedes tmpl:a/b"),
+        (["tmpl:c/d", "wide:a/b"], ["tmpl:c/d", "wide:a/b"], ""),
+    ]
 
-    def test_same_arg_instance_dropped_and_announced(self):
-        for specs in (["tmpl:a/b", "wide:a/b"], ["wide:a/b", "tmpl:a/b"]):
-            survivors, said = self.resolves(specs)
-            self.assertEqual(survivors, ["wide:a/b"], specs)
-            self.assertIn("wide:a/b supersedes tmpl:a/b", said)
-
-    def test_other_args_survive(self):
-        survivors, said = self.resolves(["tmpl:c/d", "wide:a/b"])
-        self.assertEqual(survivors, ["tmpl:c/d", "wide:a/b"])
-        self.assertEqual(said, "")
+    def test_survivors(self):
+        for specs, survivors, said in self.CASES:
+            with self.subTest(specs=specs):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    profiles = prof.resolve_profiles(specs)
+                self.assertEqual([p.spec for p in profiles], survivors)
+                if said:
+                    self.assertIn(said, err.getvalue())
+                else:
+                    self.assertEqual(err.getvalue(), "")
 
     def test_superseded_rules_never_compose(self):
         err = io.StringIO()
@@ -699,36 +770,23 @@ class TestProfileSupersedes(ArgProfileCase):
 class TestProfileArgExpansion(ArgProfileCase):
     """{arg} expands into rules.txt alone, at composition time, after validation."""
 
-    def test_rules_template_expands_the_arg(self):
-        self.profile_dir({"tmpl": self.TMPL})
-        text = prof.compose_rules(prof.resolve_profiles(["tmpl:owner/repo"]))
-        self.assertIn("example.com/owner/repo/** GET POST", text)
-        self.assertNotIn("{arg}", text)
-
-    def test_every_placeholder_occurrence_expands(self):
-        self.profile_dir({"multi": {"profile.conf": "arg_pattern = [a-z]+\n",
+    def test_every_placeholder_expands(self):
+        self.profile_dir({"tmpl": self.TMPL,
+                          "multi": {"profile.conf": "arg_pattern = [a-z]+\n",
                                     "rules.txt": "a.com/{arg}/** GET\nb.com/{arg} GET\n"}})
-        text = prof.compose_rules(prof.resolve_profiles(["multi:x"]))
-        self.assertIn("a.com/x/** GET", text)
-        self.assertIn("b.com/x GET", text)
+        for spec, lines in (("tmpl:owner/repo", ["example.com/owner/repo/** GET POST"]),
+                            ("multi:x", ["a.com/x/** GET", "b.com/x GET"])):
+            with self.subTest(spec):
+                text = prof.compose_rules(prof.resolve_profiles([spec]))
+                for line in lines:
+                    self.assertIn(line, text)
+                self.assertNotIn("{arg}", text)
 
     def test_expanded_rules_parse_and_scope_to_the_arg(self):
         self.profile_dir({"tmpl": self.TMPL})
         ruleset = prof.load_ruleset(prof.compose_rules(prof.resolve_profiles(["tmpl:a/b"])))
         self.assertIsNotNone(ruleset.match("example.com", "/a/b/x", "POST"))
         self.assertIsNone(ruleset.match("example.com", "/c/d/x", "POST"))
-
-    def test_injection_attempts_die_at_the_spec_parser(self):
-        self.profile_dir({"tmpl": self.TMPL})
-        for evil in ("a/b GET\nevil.com/** GET", "a/b evil.com/** GET",
-                     "a/b\tPOST", "a/b\rmax_body=1g"):
-            self.refuses("whitespace and control", prof.resolve_profiles, [f"tmpl:{evil}"])
-
-    def test_structural_injection_without_whitespace_dies_at_the_pattern(self):
-        # '#' would comment out the rest of the rule line; '**' would widen the path.
-        self.profile_dir({"tmpl": self.TMPL})
-        self.refuses("does not match", prof.resolve_profiles, ["tmpl:a/b#x"])
-        self.refuses("does not match", prof.resolve_profiles, ["tmpl:**"])
 
     def test_setup_and_env_are_never_templated(self):
         self.profile_dir({"holey": {"profile.conf": "arg_pattern = [a-z]+\n",
@@ -788,24 +846,21 @@ class TestCompositionOrder(ArgProfileCase):
     def test_rule_then_arg_expansion_then_static_floor(self):
         self.profile_dir({"tmpl": self.TMPL, "plain": self.PLAIN})
         profiles = prof.resolve_profiles(["plain", "tmpl:a/b"])
-        text = prof.compose_rules(profiles, ["example.com/a/b/** GET POST PUT"])
+        explicit = ["example.com/a/b/** GET POST PUT"]
+        text = prof.compose_rules(profiles, explicit)
         blocks = [text.index("# --- --rule ---"),
                   text.index("# --- profile tmpl:a/b ---"),
                   text.index("# --- profile plain ---")]
         self.assertEqual(blocks, sorted(blocks), text)
-        ruleset = prof.load_ruleset(text)
-        # All three rules cover GET /a/b/x; the --rule line (the only one with PUT)
-        # must be the one that governs it.
-        governing = ruleset.match("example.com", "/a/b/x", "GET")
-        self.assertIn("PUT", governing.methods)
-        # Without the --rule line the arg expansion (the POST-bearing rule) governs.
-        governing = prof.load_ruleset(prof.compose_rules(profiles)).match(
-            "example.com", "/a/b/x", "GET")
-        self.assertIn("POST", governing.methods)
-        # Off the arg's paths, the static floor is all that matches.
-        governing = prof.load_ruleset(prof.compose_rules(profiles)).match(
-            "example.com", "/elsewhere", "GET")
-        self.assertEqual(governing.methods, {"GET"})
+        # Every layer covers GET /a/b/x; each is told apart by its methods.
+        for label, rules, path, methods in (
+                ("--rule beats the grant", explicit, "/a/b/x", {"GET", "POST", "PUT"}),
+                ("the grant beats the floor", (), "/a/b/x", {"GET", "POST"}),
+                ("off the arg's paths, only the floor", (), "/elsewhere", {"GET"})):
+            with self.subTest(label):
+                governing = prof.load_ruleset(prof.compose_rules(profiles, rules)).match(
+                    "example.com", path, "GET")
+                self.assertEqual(governing.methods, methods)
 
     def test_github_grant_sits_between_rule_lines_and_the_floor(self):
         args = mock.Mock(with_=["github", "github-read:a/b"],
@@ -852,46 +907,41 @@ class TestProfilesListingAndRender(ArgProfileCase):
         self.assertLess(out.index("tmpl:a/b"), out.index("profile plain"))
 
     def test_render_enforces_the_arg_contract(self):
-        self.refuses("requires an argument", self.profiles_cmd, ["tmpl"])
-        self.refuses("takes no argument", self.profiles_cmd, ["plain:x/y"])
-        self.refuses("does not match", self.profiles_cmd, ["tmpl:UPPER/x"])
+        for spec, needle in (("tmpl", "requires an argument"),
+                             ("plain:x/y", "takes no argument"),
+                             ("tmpl:UPPER/x", "does not match")):
+            with self.subTest(spec):
+                self.refuses(needle, self.profiles_cmd, [spec])
 
 
 class TestProfileContextSnippets(ArgProfileCase):
     """A profile's context.md rides the guest brief: templated like rules.txt with
-    {arg}, appended once per instance, and refused at load when it uses {arg} without
-    a declared arg_pattern."""
+    {arg} and appended once per instance. A {arg} without a declared arg_pattern is a
+    load error (TestProfileArgSpecs.test_load_errors)."""
 
     SNIP = {"profile.conf": "arg_pattern = [a-z]+/[a-z]+\n",
             "rules.txt": "example.com/{arg}/** GET\n",
             "context.md": "## Grant {arg}\n\n**Use the API at `example.com/{arg}`.**\n"}
+    NOTE = {"rules.txt": "a.com/** GET\n", "context.md": "## A note\n\n**Read this first.**\n"}
 
-    def brief_for(self, specs):
-        profiles = prof.resolve_profiles(specs)
-        return br.session_context(profiles, prof.load_ruleset(prof.compose_rules(profiles)),
-                                  persistent=False)
+    CASES = [
+        # (specs, {text: how often the brief carries it})
+        (["snip:a/b", "snip:c/d", "snip:a/b"],
+         {"## Grant a/b": 1, "## Grant c/d": 1, "{arg}": 0}),
+        (["note"], {"## A note": 1}),                       # an argless snippet, verbatim
+        (["plain"], {"## Grant": 0, "## A note": 0}),       # no snippet adds nothing
+    ]
 
-    def test_snippet_lands_expanded_once_per_instance(self):
-        self.profile_dir({"snip": self.SNIP})
-        ctx = self.brief_for(["snip:a/b", "snip:c/d", "snip:a/b"])
-        self.assertEqual(ctx.count("## Grant a/b"), 1, ctx)
-        self.assertEqual(ctx.count("## Grant c/d"), 1, ctx)
-        self.assertNotIn("{arg}", ctx)
-
-    def test_argless_profile_snippet_appends_verbatim(self):
-        self.profile_dir({"note": {"rules.txt": "a.com/** GET\n",
-                                   "context.md": "## A note\n\n**Read this first.**\n"}})
-        ctx = self.brief_for(["note"])
-        self.assertEqual(ctx.count("## A note"), 1, ctx)
-
-    def test_profile_without_snippet_adds_nothing(self):
-        self.profile_dir({"plain": self.PLAIN})
-        self.assertNotIn("## Grant", self.brief_for(["plain"]))
-
-    def test_snippet_placeholder_without_pattern_refused_at_load(self):
-        self.profile_dir({"holey": {"rules.txt": "a.com/x GET\n",
-                                    "context.md": "hello {arg}\n"}})
-        self.refuses("context.md", prof.resolve_profiles, ["holey"])
+    def test_snippets(self):
+        self.profile_dir({"snip": self.SNIP, "note": self.NOTE, "plain": self.PLAIN})
+        for specs, counts in self.CASES:
+            with self.subTest(specs=specs):
+                profiles = prof.resolve_profiles(specs)
+                ctx = br.session_context(profiles,
+                                         prof.load_ruleset(prof.compose_rules(profiles)),
+                                         persistent=False)
+                for text, count in counts.items():
+                    self.assertEqual(ctx.count(text), count, text)
 
 
 class TestEmptyAllowlist(CliCase):
@@ -911,15 +961,6 @@ class TestEmptyAllowlist(CliCase):
         self.assertEqual((profiles, text, ruleset.rules), ([], "", []))
         self.assertIn("reach nothing", err.getvalue())
 
-    def test_guest_brief_describes_an_empty_allowlist(self):
-        empty = br.session_context([], prof.load_ruleset(""), persistent=False)
-        self.assertIn("The allowlist is empty", empty)
-        self.assertNotIn("Only these", empty)
-        listed = br.session_context([], prof.load_ruleset("api.anthropic.com/v1/** POST\n"),
-                                    persistent=False)
-        self.assertIn("Only these", listed)
-        self.assertIn("`api.anthropic.com/v1/**`", listed)
-
 
 class TestGuestCredential(ArgProfileCase):
     """The guest's dummy credential follows the header the host secret names, since the
@@ -928,29 +969,21 @@ class TestGuestCredential(ArgProfileCase):
     API_KEY = "ANTHROPIC_API_KEY=sk-ant-DUMMY-replaced-by-egress-proxy"
     OAUTH = "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-DUMMY-replaced-by-egress-proxy"
 
-    def env_for(self, secret):
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith("SILKGATE_EGRESS_SECRET_")}
-        if secret is not None:
-            env["SILKGATE_EGRESS_SECRET_ANTHROPIC"] = secret
-        with mock.patch.dict(os.environ, env, clear=True):
-            return mt._guest_credential_env([prof.Profile("claude")])
+    SECRETS = [
+        # (host secret, the guest's env), every real value marked REAL
+        ("x-api-key: sk-ant-api03-REAL", [API_KEY]),
+        ("Authorization: Bearer sk-ant-oat01-REAL", [OAUTH]),
+        (None, [API_KEY]),                                  # absent: the first line
+        ("no-colon-here-REAL", [API_KEY]),                  # malformed: the first line
+        ("x-other: REAL", [API_KEY]),                       # unlisted: the first line
+    ]
 
-    def test_an_api_key_secret_plants_a_dummy_api_key(self):
-        self.assertEqual(self.env_for("x-api-key: sk-ant-api03-real"), [self.API_KEY])
-
-    def test_an_authorization_secret_plants_a_dummy_oauth_token(self):
-        self.assertEqual(self.env_for("Authorization: Bearer sk-ant-oat01-real"),
-                         [self.OAUTH])
-
-    def test_an_absent_malformed_or_unlisted_secret_plants_the_first_line(self):
-        for secret in (None, "no-colon-here", "x-other: value"):
-            with self.subTest(secret=secret):
-                self.assertEqual(self.env_for(secret), [self.API_KEY])
-
-    def test_the_secret_value_never_reaches_the_guest_env(self):
-        env = self.env_for("Authorization: Bearer sk-ant-oat01-real-value")
-        self.assertNotIn("real-value", " ".join(env))
+    def test_the_dummy_follows_the_secrets_header(self):
+        for secret, planted in self.SECRETS:
+            with self.subTest(secret=secret), secret_env(secret):
+                env = mt._guest_credential_env([prof.Profile("claude")])
+                self.assertEqual(env, planted)
+                self.assertNotIn("REAL", " ".join(env))
 
     def test_the_image_env_holds_no_credential(self):
         """A baked ANTHROPIC_API_KEY would outrank CLAUDE_CODE_OAUTH_TOKEN in the guest
@@ -961,16 +994,18 @@ class TestGuestCredential(ArgProfileCase):
         self.profile_dir({"plain": {"profile.conf": "description = x\n"}})
         self.assertEqual(mt._guest_credential_env([prof.Profile("plain")]), [])
 
-    def test_a_secret_name_without_header_lines_is_refused_at_load(self):
-        self.profile_dir({"bad": {"profile.conf": "guest_credential = anthropic\n"}})
-        with self.assertRaises(SystemExit):
-            prof.Profile("bad")
+    LOAD_ERRORS = [
+        ("a secret name without header lines", "guest_credential = anthropic\n"),
+        ("a header line that is not KEY=VALUE",
+         "guest_credential = anthropic\nguest_credential.x-api-key = nope\n"),
+    ]
 
-    def test_a_header_line_that_is_not_key_value_is_refused_at_load(self):
-        self.profile_dir({"bad": {"profile.conf": "guest_credential = anthropic\n"
-                                                  "guest_credential.x-api-key = nope\n"}})
-        with self.assertRaises(SystemExit):
-            prof.Profile("bad")
+    def test_load_errors(self):
+        self.profile_dir({f"bad{i}": {"profile.conf": conf}
+                          for i, (_, conf) in enumerate(self.LOAD_ERRORS)})
+        for i, (label, _) in enumerate(self.LOAD_ERRORS):
+            with self.subTest(label):
+                self.refuses("guest_credential", prof.Profile, f"bad{i}")
 
 
 class TestSecretValidation(CliCase):
@@ -978,115 +1013,60 @@ class TestSecretValidation(CliCase):
     the session comes up even when secrets are missing or malformed; cmd_secret_set
     is the one hard-error path for absent or malformed values."""
 
-    _RULE = "api.anthropic.com/v1/** POST inject_auth=anthropic max_body=10m"
+    RULE = "api.anthropic.com/v1/** POST inject_auth=anthropic max_body=10m"
 
-    def _ruleset(self):
-        return prof.load_ruleset(self._RULE)
+    LAUNCH = [
+        # (label, secret, what the warning says, or None for silence)
+        ("valid", "x-api-key: sk-ant-test", None),
+        ("absent", None, "is not set"),
+        # Set, so truthy, but _parse_secret rejects it: the proxy would deny every request.
+        ("empty value", "x-api-key: ", "not a valid"),
+        ("no colon", "no-colon-here", "not a valid"),
+    ]
 
-    def test_check_secrets_passes_when_valid(self):
-        ruleset = self._ruleset()
-        err = io.StringIO()
-        with mock.patch.dict(os.environ,
-                             {"SILKGATE_EGRESS_SECRET_ANTHROPIC": "x-api-key: sk-ant-test"}):
-            with contextlib.redirect_stderr(err):
-                prof.check_secrets(ruleset)
-        self.assertEqual(err.getvalue(), "")
+    def test_launch_warns_and_continues(self):
+        for label, secret, said in self.LAUNCH:
+            with self.subTest(label), secret_env(secret):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    prof.check_secrets(prof.load_ruleset(self.RULE))     # never dies
+                if said is None:
+                    self.assertEqual(err.getvalue(), "")
+                    continue
+                for phrase in (said, "SILKGATE_EGRESS_SECRET_ANTHROPIC",
+                               "inject_auth=anthropic"):
+                    self.assertIn(phrase, err.getvalue())
 
-    def test_check_secrets_warns_when_absent(self):
-        ruleset = self._ruleset()
-        err = io.StringIO()
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith("SILKGATE_EGRESS_SECRET_")}
-        with mock.patch.dict(os.environ, env, clear=True):
-            with contextlib.redirect_stderr(err):
-                prof.check_secrets(ruleset)
-        self.assertIn("SILKGATE_EGRESS_SECRET_ANTHROPIC", err.getvalue())
-        self.assertIn("is not set", err.getvalue())
-        self.assertIn("inject_auth=anthropic", err.getvalue())
-
-    def test_check_secrets_warns_when_malformed(self):
-        """A value like "x-api-key: " (empty after the colon) passes truthiness but is
-        rejected by _parse_secret — the proxy would deny every matching request."""
-        ruleset = self._ruleset()
-        err = io.StringIO()
-        with mock.patch.dict(os.environ,
-                             {"SILKGATE_EGRESS_SECRET_ANTHROPIC": "x-api-key: "}):
-            with contextlib.redirect_stderr(err):
-                prof.check_secrets(ruleset)
-        self.assertIn("SILKGATE_EGRESS_SECRET_ANTHROPIC", err.getvalue())
-        self.assertIn('not a valid', err.getvalue())
-        self.assertIn("inject_auth=anthropic", err.getvalue())
-
-    def test_check_secrets_does_not_die_when_missing(self):
-        """Launches always warn and continue — check_secrets never dies."""
-        ruleset = self._ruleset()
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith("SILKGATE_EGRESS_SECRET_")}
-        with mock.patch.dict(os.environ, env, clear=True):
-            with contextlib.redirect_stderr(io.StringIO()):
-                prof.check_secrets(ruleset)   # must not raise
-
-    def test_check_secrets_does_not_die_when_malformed(self):
-        """A malformed but set secret is a warning, not a fatal error at launch."""
-        ruleset = self._ruleset()
-        with mock.patch.dict(os.environ,
-                             {"SILKGATE_EGRESS_SECRET_ANTHROPIC": "no-colon-here"}):
-            with contextlib.redirect_stderr(io.StringIO()):
-                prof.check_secrets(ruleset)   # must not raise
-
-    def test_cmd_secret_set_rejects_malformed_value(self):
-        """cmd_secret_set keeps a hard error so push errors are caught before the proxy."""
+    def test_secret_set_refuses(self):
+        # A hard error, so a bad push is caught before it reaches the proxy.
         args = mock.Mock()
         args.name = "anthropic"
         args.session = "foo"
-        with mock.patch.dict(os.environ,
-                             {"SILKGATE_EGRESS_SECRET_ANTHROPIC": "no-colon-here"}):
-            self.refuses("not a valid", sg.cmd_secret_set, args)
+        for secret, needle in (("no-colon-here", "not a valid"), (None, "missing secret")):
+            with self.subTest(secret=secret), secret_env(secret):
+                self.refuses(needle, sg.cmd_secret_set, args)
 
-    def test_cmd_secret_set_dies_when_absent(self):
-        """Absence is still a hard error for explicit set operations."""
-        args = mock.Mock()
-        args.name = "anthropic"
-        args.session = "foo"
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith("SILKGATE_EGRESS_SECRET_")}
-        with mock.patch.dict(os.environ, env, clear=True):
-            self.refuses("missing secret", sg.cmd_secret_set, args)
+    BRIEF = [
+        # (label, rules, secret, text the brief carries, text it never carries)
+        ("available", RULE, "x-api-key: sk-ant-test",
+         ("inject_auth=anthropic", "available", "`x-api-key`"),    # names the header
+         ("sk-ant-test",)),                                        # never its value
+        ("absent", RULE, None, ("inject_auth=anthropic", "missing (", "not set"), ()),
+        # A header name parsed out of a malformed secret is a guess: never surface it.
+        ("malformed", RULE, "x-api-key: ", ("inject_auth=anthropic", "missing ("),
+         ("x-api-key",)),
+        ("no inject_auth rule", "api.anthropic.com/v1/** POST\n", "x-api-key: sk-ant-test",
+         (), ("Injected credentials", "sk-ant-test")),
+    ]
 
-    def test_session_context_lists_available_credential(self):
-        ruleset = self._ruleset()
-        with mock.patch.dict(os.environ,
-                             {"SILKGATE_EGRESS_SECRET_ANTHROPIC": "x-api-key: sk-ant-test"}):
-            ctx = br.session_context([], ruleset, persistent=False)
-        self.assertIn("inject_auth=anthropic", ctx)
-        self.assertIn("available", ctx)
-        self.assertIn("`x-api-key`", ctx)          # names the header the proxy rewrites
-        self.assertNotIn("sk-ant-test", ctx)       # and never any part of its value
-
-    def test_session_context_lists_missing_credential(self):
-        ruleset = self._ruleset()
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith("SILKGATE_EGRESS_SECRET_")}
-        with mock.patch.dict(os.environ, env, clear=True):
-            ctx = br.session_context([], ruleset, persistent=False)
-        self.assertIn("inject_auth=anthropic", ctx)
-        self.assertIn("missing (", ctx)
-        self.assertIn("not set", ctx)
-
-    def test_session_context_lists_malformed_credential(self):
-        ruleset = self._ruleset()
-        with mock.patch.dict(os.environ,
-                             {"SILKGATE_EGRESS_SECRET_ANTHROPIC": "x-api-key: "}):
-            ctx = br.session_context([], ruleset, persistent=False)
-        self.assertIn("inject_auth=anthropic", ctx)
-        self.assertIn("missing (", ctx)
-        # A header name parsed out of a malformed secret is a guess — never surface it.
-        self.assertNotIn("x-api-key", ctx)
-
-    def test_session_context_omits_section_when_no_inject_auth(self):
-        ruleset = prof.load_ruleset("api.anthropic.com/v1/** POST\n")
-        ctx = br.session_context([], ruleset, persistent=False)
-        self.assertNotIn("Injected credentials", ctx)
+    def test_brief_reports_credentials_without_values(self):
+        for label, rules, secret, present, absent in self.BRIEF:
+            with self.subTest(label), secret_env(secret):
+                ctx = br.session_context([], prof.load_ruleset(rules), persistent=False)
+                for text in present:
+                    self.assertIn(text, ctx)
+                for text in absent:
+                    self.assertNotIn(text, ctx)
 
 
 class TestVerifyScoring(CliCase):
@@ -1099,39 +1079,40 @@ class TestVerifyScoring(CliCase):
     ALL = frozenset(vf._VERIFY_CHECKS)
     FREE = frozenset(vf._VERIFY_TOOL_FREE)
     NEEDS_TOOLS = ALL - FREE
+    ONE = max(ALL)
 
     def test_parse_checks(self):
         ran = ",".join(str(i) for i in sorted(self.ALL))
-        self.assertEqual(vf._parse_checks(f"CHECKS: ran={ran} skipped="),
-                         (set(self.ALL), set(), set()))
-        self.assertEqual(vf._parse_checks("[12:00:00.000] CHECKS: ran=3,7 skipped=1,2,4,5,6"),
-                         ({3, 7}, {1, 2, 4, 5, 6}, set()))
-        self.assertEqual(vf._parse_checks("CHECKS: ran= skipped="), (set(), set(), set()))
+        for line, expected in (
+                (f"CHECKS: ran={ran} skipped=", (set(self.ALL), set(), set())),
+                ("[12:00:00.000] CHECKS: ran=3,7 skipped=1,2,4,5,6",
+                 ({3, 7}, {1, 2, 4, 5, 6}, set())),
+                ("CHECKS: ran= skipped=", (set(), set(), set()))):
+            with self.subTest(line):
+                self.assertEqual(vf._parse_checks(line), expected)
 
-    def test_full_demands_every_check(self):
-        self.assertIsNone(
-            vf._verify_shortfall(len(self.ALL), 0, set(self.ALL), set(), full=True))
-        self.assertIn("never ran",
-                      vf._verify_shortfall(len(self.FREE), 0, set(self.FREE),
-                                           set(self.NEEDS_TOOLS), full=True))
-        one = max(self.ALL)
-        self.assertIn(str(one), vf._verify_shortfall(len(self.ALL) - 1, 0,
-                                                    self.ALL - {one}, {one}, full=True))
+    SHORTFALLS = [
+        # (label, passed, failed, ran, skipped, full, the verdict's phrase, or None to pass)
+        ("full, every check ran", len(ALL), 0, ALL, set(), True, None),
+        ("full, only the tool-free ran", len(FREE), 0, FREE, NEEDS_TOOLS, True, "never ran"),
+        ("full, one skipped, named", len(ALL) - 1, 0, ALL - {ONE}, {ONE}, True, str(ONE)),
+        ("quick, the tool-free ran", len(FREE), 0, FREE, NEEDS_TOOLS, False, None),
+        ("quick, the tool-free skipped", len(NEEDS_TOOLS), 0, NEEDS_TOOLS, FREE, False,
+         "never ran"),
+        ("a failure is still a failure", len(ALL) - 1, 1, ALL, set(), True, "FAILED"),
+        ("the count disagrees with the ids", len(FREE) + 1, 0, FREE, set(), False,
+         "disagrees"),
+    ]
 
-    def test_quick_form_demands_the_tool_free_checks(self):
-        self.assertIsNone(vf._verify_shortfall(len(self.FREE), 0, set(self.FREE),
-                                               set(self.NEEDS_TOOLS), full=False))
-        self.assertIn("never ran",
-                      vf._verify_shortfall(len(self.NEEDS_TOOLS), 0, set(self.NEEDS_TOOLS),
-                                           set(self.FREE), full=False))
-
-    def test_a_failure_is_still_a_failure(self):
-        self.assertIn("FAILED",
-                      vf._verify_shortfall(len(self.ALL) - 1, 1, set(self.ALL), set(),
-                                           full=True))
-        self.assertIn("disagrees",
-                      vf._verify_shortfall(len(self.FREE) + 1, 0, set(self.FREE), set(),
-                                           full=False))
+    def test_shortfall(self):
+        for label, passed, failed, ran, skipped, full, needle in self.SHORTFALLS:
+            with self.subTest(label):
+                verdict = vf._verify_shortfall(passed, failed, set(ran), set(skipped),
+                                               full=full)
+                if needle is None:
+                    self.assertIsNone(verdict)
+                else:
+                    self.assertIn(needle, verdict)
 
     def test_verify_guest_script_reports_the_ids_the_cli_expects(self):
         script = (REPO / "test" / "verify_guest.sh").read_text()
@@ -1153,7 +1134,7 @@ class TestPreflight(CliCase):
         return mock.patch.object(sg.shutil, "which",
                                  lambda b, *a, **k: f"/fake/bin/{b}" if b in present else None)
 
-    def demanded(self, argv, *, ca=False):
+    def demanded(self, argv, *, ca):
         """The set of binaries a command's preflight asks for, via a spy that stops the
         command before it does anything else."""
         seen = []
@@ -1175,6 +1156,23 @@ class TestPreflight(CliCase):
         self.assertEqual(caught.exception.code, 42, argv)
         return set(seen)
 
+    # Derived from what each cmd_* dials, not from what feels symmetric: an explicit
+    # --image is run as-is (never built), so docker drops out of run/up with it, and
+    # write_build_context's ensure_ca shells out to mitmdump only while no CA exists.
+    MATRIX = [
+        # (argv, a CA already exists, the binaries preflight demands)
+        (["build"], False, {"docker", "msb", "mitmdump"}),
+        (["build"], True, {"docker", "msb"}),
+        (["run", "--", "true"], False, {"docker", "msb", "mitmdump"}),
+        (["up", "--name", "pf1"], False, {"docker", "msb", "mitmdump"}),
+        (["run", "--image", "img:1", "--", "true"], False, {"msb", "mitmdump"}),
+        (["up", "--name", "pf2", "--image", "img:1"], False, {"msb", "mitmdump"}),
+        (["run", "--checkout", "--", "true"], False, {"docker", "msb", "mitmdump", "git"}),
+        (["up", "--name", "pf4", "--checkout"], False, {"docker", "msb", "mitmdump", "git"}),
+        (["verify"], False, {"msb", "mitmdump"}),
+        (["down", "pf3"], False, {"msb"}),
+    ]
+
     def test_the_per_command_matrix(self):
         # `down` validates the session exists before asking after the toolchain, so it
         # needs one to tear down.
@@ -1183,41 +1181,9 @@ class TestPreflight(CliCase):
         self.addCleanup(shutil.rmtree, sdir, ignore_errors=True)
         (sdir / "meta.json").write_text(json.dumps(
             {"name": "pf3", "sandbox": ss.sandbox_name("pf3"), "port": 8090}))
-        # Derived from what each cmd_* dials, not from what feels symmetric: an explicit
-        # --image is run as-is (never built), so docker drops out of run/up with it.
-        for argv, tools in [
-            (["build"], {"docker", "msb", "mitmdump"}),
-            (["run", "--", "true"], {"docker", "msb", "mitmdump"}),
-            (["up", "--name", "pf1"], {"docker", "msb", "mitmdump"}),
-            (["run", "--image", "img:1", "--", "true"], {"msb", "mitmdump"}),
-            (["up", "--name", "pf2", "--image", "img:1"], {"msb", "mitmdump"}),
-            (["run", "--checkout", "--", "true"], {"docker", "msb", "mitmdump", "git"}),
-            (["up", "--name", "pf4", "--checkout"], {"docker", "msb", "mitmdump", "git"}),
-            (["verify"], {"msb", "mitmdump"}),
-            (["down", "pf3"], {"msb"}),
-        ]:
-            self.assertEqual(self.demanded(argv), tools, argv)
-
-    def test_build_needs_mitmdump_only_until_the_ca_exists(self):
-        # write_build_context runs ensure_ca, which shells out to mitmdump only when
-        # ~/.mitmproxy holds no CA yet.
-        self.assertEqual(self.demanded(["build"], ca=True), {"docker", "msb"})
-        self.assertEqual(self.demanded(["build"], ca=False), {"docker", "msb", "mitmdump"})
-
-    def test_one_run_names_every_missing_tool(self):
-        err = io.StringIO()
-        with self.path_holding(), \
-                mock.patch.object(pt, "MITM_CA", self.tmp / "absent-ca.pem"), \
-                mock.patch.object(sys, "argv", ["silkgate", "run", "--", "true"]), \
-                contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:
-            pkg.main.main()
-        self.assertEqual(caught.exception.code, 1)
-        # A plain run's toolchain — git is hinted too, but only --checkout/--branch demand it.
-        for binary in ("docker", "msb", "mitmdump"):
-            self.assertIn(f"{binary} — {con._TOOL_HINTS[binary]}", err.getvalue())
-        # Bytes: str.splitlines would split on the (invisible) mark itself.
-        for line in err.getvalue().encode().splitlines():    # host voice, so marked
-            self.assertTrue(line.startswith(con._ERR_TAG), repr(line))
+        for argv, ca, tools in self.MATRIX:
+            with self.subTest(argv=argv, ca=ca):
+                self.assertEqual(self.demanded(argv, ca=ca), tools)
 
     def test_a_complete_toolchain_passes_silently(self):
         err = io.StringIO()
@@ -1225,21 +1191,21 @@ class TestPreflight(CliCase):
             con.preflight("docker", "msb", "mitmdump")
         self.assertEqual(err.getvalue(), "")
 
+    WHICH = [
+        # (absent binary, the call site's hint, the hint the refusal carries, one it drops)
+        ("mitmdump", "pip install mitmproxy", con._TOOL_HINTS["mitmdump"], None),
+        ("docker", "a stale hint", con._TOOL_HINTS["docker"], "a stale hint"),  # the table wins
+        ("exotic", "install exotic", "install exotic", None),     # unknown to the table
+    ]
+
     def test_which_stays_the_last_line_of_defence(self):
         with self.path_holding():
-            message = self.refuses("mitmdump not found", con.which, "mitmdump",
-                                   "pip install mitmproxy")
-            self.assertIn(con._TOOL_HINTS["mitmdump"], message)
-
-    def test_the_table_owns_the_hint(self):
-        # A call-site hint that drifted from the table is overridden by it; a binary the
-        # table does not know still gets the hint it was called with.
-        with self.path_holding():
-            message = self.refuses("docker not found", con.which, "docker", "a stale hint")
-            self.assertIn(con._TOOL_HINTS["docker"], message)
-            self.assertNotIn("a stale hint", message)
-            message = self.refuses("exotic not found", con.which, "exotic", "install exotic")
-            self.assertIn("install exotic", message)
+            for binary, hint, shown, dropped in self.WHICH:
+                with self.subTest(binary):
+                    message = self.refuses(f"{binary} not found", con.which, binary, hint)
+                    self.assertIn(shown, message)
+                    if dropped:
+                        self.assertNotIn(dropped, message)
         with self.path_holding("docker"):
             self.assertEqual(con.which("docker"), "/fake/bin/docker")
 
@@ -1275,51 +1241,43 @@ class TestDoctor(CliCase):
     """One command for a user whose sandbox will not start: every tool, one pass,
     presence only — health is `silkgate verify`'s question."""
 
-    def which_finding(self, *present):
-        return mock.patch.object(sg.shutil, "which",
-                                 lambda b, *a, **k: f"/fake/bin/{b}" if b in present else None)
-
-    def doctor(self):
+    def doctor(self, *present):
         out, err = io.StringIO(), io.StringIO()
         code = 0
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with mock.patch.object(sg.shutil, "which",
+                               lambda b, *a, **k: f"/fake/bin/{b}" if b in present else None), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 sg.cmd_doctor(None)
             except SystemExit as e:
                 code = e.code
         return out.getvalue(), err.getvalue(), code
 
-    def test_reports_every_missing_tool_and_fails(self):
-        with self.which_finding():
-            out, err, code = self.doctor()
-        self.assertNotEqual(code, 0)
-        for binary, hint in con._TOOL_HINTS.items():
-            self.assertIn(binary, out)
-            self.assertIn(hint, out)
-        self.assertIn(f"missing {len(con._TOOL_HINTS)} of {len(con._TOOL_HINTS)}", err)
-
-    def test_reports_paths_and_passes_when_complete(self):
-        with self.which_finding(*con._TOOL_HINTS):
-            out, err, code = self.doctor()
-        self.assertEqual(code, 0)
-        for binary in con._TOOL_HINTS:
-            self.assertIn(f"/fake/bin/{binary}", out)
-        self.assertNotIn("missing", out)
-        self.assertIn("toolchain complete", err)
-
-    def test_a_partial_shortfall_is_counted(self):
-        with self.which_finding(*(set(con._TOOL_HINTS) - {"msb"})):
-            out, err, code = self.doctor()
-        self.assertNotEqual(code, 0)
-        self.assertIn(con._TOOL_HINTS["msb"], out)
-        self.assertIn(f"missing 1 of {len(con._TOOL_HINTS)}", err)
+    def test_doctor(self):
+        tools = con._TOOL_HINTS
+        n = len(tools)
+        for label, present, ok, out_has, out_lacks, err_has in (
+                ("nothing installed", (), False,
+                 [*tools, *tools.values()], [], f"missing {n} of {n}"),
+                ("everything installed", tuple(tools), True,
+                 [f"/fake/bin/{b}" for b in tools], ["missing"], "toolchain complete"),
+                ("msb missing", tuple(set(tools) - {"msb"}), False,
+                 [tools["msb"]], [], f"missing 1 of {n}")):
+            with self.subTest(label):
+                out, err, code = self.doctor(*present)
+                self.assertEqual(code == 0, ok, code)
+                for text in out_has:
+                    self.assertIn(text, out)
+                for text in out_lacks:
+                    self.assertNotIn(text, out)
+                self.assertIn(err_has, err)
 
 
 class TestMarkedArgparse(CliCase):
-    """Task 2: argparse's usage/error lines are host voice, so every one of its stderr
-    lines must open with the mark — asserted on bytes from a real subprocess, because
-    the marker is invisible in a terminal by design. The expected byte is read from the
-    module (con._ERR_TAG): argparse is held to say()'s convention, whatever that byte is.
+    """argparse's usage/error lines are host voice, so every one of its stderr lines must
+    open with the mark — asserted on bytes from a real subprocess, because the marker is
+    invisible in a terminal by design. The expected byte is read from the module
+    (con._ERR_TAG): argparse is held to say()'s convention, whatever that byte is.
     """
 
     def run_cli(self, *argv, path=None):
@@ -1335,23 +1293,24 @@ class TestMarkedArgparse(CliCase):
             self.assertTrue(line.startswith(con._ERR_TAG),
                             f"unmarked host-voice line: {line!r}")
 
-    def test_bad_subcommand_keeps_status_and_text_and_gains_the_mark(self):
-        proc = self.run_cli("bogus")
-        self.assertEqual(proc.returncode, 2)                 # argparse's usage-error status
-        self.assert_marked(proc.stderr)
-        self.assertIn(b"usage: silkgate", proc.stderr)       # the message text survives
-        self.assertIn(b"silkgate: error:", proc.stderr)
-        self.assertEqual(proc.stdout, b"")
+    USAGE_ERRORS = [
+        # (argv, the parser that reports it)
+        (("bogus",), b"silkgate"),
+        (("exec",), b"silkgate exec"),
+        (("logs",), b"silkgate logs"),
+        (("secret",), b"silkgate secret"),                  # a nested subparser's parser
+        (("run", "--port"), b"silkgate run"),
+    ]
 
-    def test_subparser_errors_are_marked_too(self):
-        for argv, prog in [(("exec",), b"silkgate exec"),
-                           (("logs",), b"silkgate logs"),
-                           (("secret",), b"silkgate secret"),   # a nested subparser's parser
-                           (("run", "--port"), b"silkgate run")]:
-            proc = self.run_cli(*argv)
-            self.assertEqual(proc.returncode, 2, argv)
-            self.assert_marked(proc.stderr)
-            self.assertIn(prog + b": error:", proc.stderr, argv)
+    def test_usage_errors_keep_status_and_text_and_gain_the_mark(self):
+        for argv, prog in self.USAGE_ERRORS:
+            with self.subTest(argv=argv):
+                proc = self.run_cli(*argv)
+                self.assertEqual(proc.returncode, 2)         # argparse's usage-error status
+                self.assert_marked(proc.stderr)
+                self.assertIn(b"usage: " + prog, proc.stderr)    # the message text survives
+                self.assertIn(prog + b": error:", proc.stderr)
+                self.assertEqual(proc.stdout, b"")
 
     def test_help_stays_bare_and_exits_zero(self):
         proc = self.run_cli("-h")
@@ -1366,7 +1325,8 @@ class TestMarkedArgparse(CliCase):
         proc = self.run_cli("run", "--", "true", path="/nonexistent-path-entry")
         self.assertEqual(proc.returncode, 1)
         self.assert_marked(proc.stderr)
-        # A plain run's toolchain — git is in _TOOL_HINTS too, but only --checkout/--branch demand it.
+        # A plain run's toolchain — git is in _TOOL_HINTS too, but only --checkout/--branch
+        # demand it.
         for binary in ("docker", "msb", "mitmdump"):
             self.assertIn(f"{binary} — {con._TOOL_HINTS[binary]}".encode(), proc.stderr)
 
@@ -1380,7 +1340,6 @@ class GitRepoCase(CliCase):
             return self.refuses(needle, pkg.main.main)
 
     def git_profile(self):
-        import types
         return [types.SimpleNamespace(name="git")]
 
     def _repo(self, commit=True, name="repo"):
@@ -1388,11 +1347,14 @@ class GitRepoCase(CliCase):
         subprocess.run(["git", "init", "-q", "-b", "main", str(root)],
                        check=True, capture_output=True, env=_git_env())
         if commit:
-            subprocess.run(["git", "-C", str(root), "-c", "user.name=t",
-                            "-c", "user.email=t@t.invalid", "commit", "-q",
-                            "--allow-empty", "-m", "seed"], check=True, capture_output=True,
-                           env=_git_env())
+            self._commit(root, "seed")
         return root
+
+    def _commit(self, root, message):
+        subprocess.run(["git", "-C", str(root), "-c", "user.name=t",
+                        "-c", "user.email=t@t.invalid", "commit", "-q",
+                        "--allow-empty", "-m", message], check=True, capture_output=True,
+                       env=_git_env())
 
     def _rev(self, root, ref="HEAD"):
         return subprocess.run(["git", "-C", str(root), "rev-parse", ref],
@@ -1431,20 +1393,65 @@ class TestRunName(GitRepoCase):
         self.argv_refuses("already exists", ["run", "--name", "rn2", "--", "true"])
 
 
+class TestGitSessionFlags(GitRepoCase):
+    """What run/up refuse for --branch and --checkout before any host process starts, and
+    what the specs refuse against a real repository."""
+
+    # --branch and --checkout own /workspace: a nested DST would be nested virtiofs on
+    # top of the session's workspace, and spelling must not dodge the rule. {d} is a
+    # scratch directory.
+    ARGV_REFUSED = [
+        # (argv, the refusal's key phrase)
+        (["run", "--branch", "x", "--", "true"], "--with git"),
+        (["run", "--checkout", "--", "true"], "--with git"),
+        (["up", "--name", "co1", "--checkout"], "--with git"),
+        (["run", "--with", "git", "--branch", "x", "-e", "GIT_DIR=/x", "--", "true"],
+         "conflicts with --branch"),
+        (["run", "--with", "git", "--checkout", "-e", "GIT_DIR=/x", "--", "true"],
+         "conflicts with --checkout"),
+        (["up", "--name", "co2", "--with", "git", "--checkout", "-e", "GIT_WORK_TREE=/x"],
+         "conflicts with --checkout"),
+        *[(argv, "owns /workspace")
+          for dst in ("/workspace", "/workspace/", "/workspace/sub", "/x/../workspace")
+          for argv in (["run", "--branch", "x", "-v", f"{{d}}:{dst}", "--", "true"],
+                       ["up", "--name", "col1", "--branch", "x", "-v", f"{{d}}:{dst}"])],
+        *[(["run", "--checkout", "-v", f"{{d}}:{dst}", "--", "true"], "owns /workspace")
+          for dst in ("/workspace", "/workspace/sub")],
+    ]
+
+    def test_argv_refused(self):
+        for argv, needle in self.ARGV_REFUSED:
+            argv = [a.format(d=self.tmp) for a in argv]
+            with self.subTest(argv=argv):
+                self.argv_refuses(needle, argv)
+
+    def test_a_charset_precheck_needs_no_git(self):
+        for spec, needle in ((gt._branch_spec, "invalid branch name"),
+                             (gt._checkout_spec, "invalid ref")):
+            for bad in ("-x", "a b", "a\tb"):
+                with self.subTest(spec=spec.__name__, name=bad):
+                    self.refuses(needle, spec, bad, self.git_profile(), [])
+
+    @unittest.skipUnless(shutil.which("git"), "these drive a real repository")
+    def test_repo_refusals(self):
+        (self.tmp / "none").mkdir()
+        self._repo(commit=False, name="unborn")
+        self._repo()
+        for cwd, spec, ref, phrases in (
+                ("none", gt._branch_spec, "x", ("inside a git work tree",)),
+                ("none", gt._checkout_spec, "HEAD", ("inside a git work tree",)),
+                ("unborn", gt._branch_spec, "x", ("cannot resolve", "'HEAD'")),
+                ("repo", gt._checkout_spec, "nope", ("cannot resolve", "'nope'")),
+                ("repo", gt._branch_spec, "a..b", ("invalid branch name",)),
+                ("repo", gt._branch_spec, "main", ("already exists",))):
+            with self.subTest(cwd=cwd, spec=spec.__name__, ref=ref), self._cwd(self.tmp / cwd):
+                message = self.refuses(phrases[0], spec, ref, self.git_profile(), [])
+                for phrase in phrases[1:]:                  # the unresolvable ref is named
+                    self.assertIn(phrase, message)
+
+
 class TestBranchGuards(GitRepoCase):
-    """--branch: what run/up refuse before any host process, and the derived-workspace locks."""
-
-    # --- flag surface, no git needed ------------------------------------------
-
-    def test_branch_owns_workspace_against_mounts(self):
-        # /workspace and anything under it — a nested DST would be nested virtiofs on
-        # top of the branch workspace mount, and spelling must not dodge the rule.
-        d = str(self.tmp)
-        for dst in ("/workspace", "/workspace/", "/workspace/sub", "/x/../workspace"):
-            self.argv_refuses("owns /workspace",
-                              ["run", "--branch", "x", "-v", f"{d}:{dst}", "--", "true"])
-            self.argv_refuses("owns /workspace",
-                              ["up", "--name", "col1", "--branch", "x", "-v", f"{d}:{dst}"])
+    """--branch: the spec it derives from the repository, and the derived-workspace locks."""
 
     def test_mounts_combine_with_branch(self):
         # A -v mount beside --branch is legal: only /workspace is owned. Reaching the
@@ -1467,26 +1474,12 @@ class TestBranchGuards(GitRepoCase):
             pkg.main.main()
         self.assertEqual(caught.exception.code, 42)
 
-    def test_branch_needs_the_git_profile(self):
-        self.argv_refuses("--with git", ["run", "--branch", "x", "--", "true"])
-
-    def test_branch_owns_its_guest_env(self):
-        self.argv_refuses("conflicts with --branch",
-                          ["run", "--with", "git", "--branch", "x",
-                           "-e", "GIT_DIR=/x", "--", "true"])
-
-    def test_branch_name_precheck_needs_no_git(self):
-        for bad in ("-x", "a b", "a\tb"):
-            self.refuses("invalid branch name", gt._branch_spec, bad, self.git_profile(), [])
-
     # --- repo validation, real git --------------------------------------------
 
     @unittest.skipUnless(shutil.which("git"), "these drive a real repository")
     def test_branch_spec_against_a_repo(self):
         root = self._repo()
         with self._cwd(root):
-            self.refuses("invalid branch name", gt._branch_spec, "a..b", self.git_profile(), [])
-            self.refuses("already exists", gt._branch_spec, "main", self.git_profile(), [])
             spec = gt._branch_spec("agent/x", self.git_profile(), [])
         self.assertEqual(Path(spec["git_dir"]), (root / ".git").resolve())
         self.assertEqual(Path(spec["repo_root"]), root.resolve())
@@ -1513,17 +1506,6 @@ class TestBranchGuards(GitRepoCase):
                          exclude.read_text().splitlines() if exclude.is_file() else [])
 
     @unittest.skipUnless(shutil.which("git"), "these drive a real repository")
-    def test_branch_spec_refuses_a_repoless_cwd_and_an_unborn_head(self):
-        empty = self.tmp / "empty"
-        empty.mkdir()
-        with self._cwd(empty):
-            self.refuses("inside a git work tree", gt._branch_spec, "x", self.git_profile(), [])
-        with self._cwd(self._repo(commit=False, name="unborn")):
-            message = self.refuses("cannot resolve", gt._branch_spec, "x",
-                                   self.git_profile(), [])
-        self.assertIn("'HEAD'", message)            # the unresolvable ref is named
-
-    @unittest.skipUnless(shutil.which("git"), "these drive a real repository")
     def test_branch_spec_from_a_linked_worktree(self):
         # git_dir must be the common dir (the worktree's own gitdir has no objects), and
         # the base must be the worktree's HEAD, not the main checkout's.
@@ -1531,16 +1513,11 @@ class TestBranchGuards(GitRepoCase):
         wt = self.tmp / "wt"
         subprocess.run(["git", "-C", str(root), "worktree", "add", "-q", "--detach", str(wt)],
                        check=True, capture_output=True, env=_git_env())
-        subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c",
-                        "user.email=t@t.invalid", "commit", "-q", "--allow-empty",
-                        "-m", "ahead"], check=True, capture_output=True, env=_git_env())
-        head = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"],
-                              capture_output=True, text=True, check=True,
-                              env=_git_env()).stdout.strip()
+        self._commit(wt, "ahead")
         with self._cwd(wt):
             spec = gt._branch_spec("agent/x", self.git_profile(), [])
         self.assertEqual(Path(spec["git_dir"]), (root / ".git").resolve())
-        self.assertEqual(spec["base"], head)
+        self.assertEqual(spec["base"], self._rev(wt))
 
     def test_exclude_silkgate_is_idempotent_and_preserving(self):
         git_dir = self.tmp / "gd"
@@ -1566,8 +1543,8 @@ class TestBranchGuards(GitRepoCase):
         self.assertFalse(any("/root/lfsstore" in m for m in mounts),
                          "no lfs mount when the repo has no .git/lfs")
         (root / ".git" / "lfs").mkdir()
-        ws2, mounts2 = gt._branch_workspace(self.spec_for(root), "n2")
-        self.assertIn(f"{root / '.git' / 'lfs'}:/root/lfsstore:rw", mounts2)
+        _, mounts = gt._branch_workspace(self.spec_for(root), "n2")
+        self.assertIn(f"{root / '.git' / 'lfs'}:/root/lfsstore:rw", mounts)
 
     def test_branch_workspace_refuses_a_leftover(self):
         root = self.tmp / "proj"
@@ -1578,53 +1555,26 @@ class TestBranchGuards(GitRepoCase):
         root = Path(pt.SILK_DIR) / "somerepo"
         self.refuses("silkgate's own state", gt._branch_workspace, self.spec_for(root), "n1")
 
-    def test_mount_guard_accepts_the_nested_sandbox_dir(self):
-        # The pin for the whole layout: the repo root stays refused while the derived
-        # directory nested inside it mounts — nesting is what separates the two.
-        repo = self.tmp / "nestrepo"
-        (repo / ".git").mkdir(parents=True)
-        nested = repo / ".silkgate" / "sandboxes" / "x"
-        nested.mkdir(parents=True)
-        self.refuses("refusing to mount", mnt._mount_args, [f"{repo}:/workspace:rw"])
-        self.assertEqual(mnt._mount_args([f"{nested}:/workspace:rw"]),
-                         [(str(nested.resolve()), "/workspace", "rw")])
-
-    # --- meta as input ----------------------------------------------------------
-
-    def plant_meta(self, name, **extra):
-        sdir = pt.SESSIONS_DIR / name
-        sdir.mkdir(parents=True)
-        self.addCleanup(shutil.rmtree, sdir, ignore_errors=True)
-        (sdir / "meta.json").write_text(json.dumps(
-            {"name": name, "sandbox": f"sg-{name}", **extra}))
-
-    def test_read_meta_refuses_a_planted_branch(self):
-        self.plant_meta("aaa111", branch="-evil", base="0" * 40)
-        self.refuses("refusing it", ss.read_meta, "aaa111")
-
-    def test_read_meta_refuses_a_planted_base(self):
-        self.plant_meta("bbb222", branch="fine", base="not-a-sha")
-        self.refuses("refusing it", ss.read_meta, "bbb222")
-
-    def test_read_meta_accepts_a_wellformed_branch_meta(self):
-        self.plant_meta("ccc333", branch="agent/x", base="0" * 40)
-        self.assertEqual(ss.read_meta("ccc333")["branch"], "agent/x")
-
     def test_reap_needs_both_locks(self):
+        # meta is data from disk and the reap is an rmtree: the flag alone, or the path
+        # alone, deletes nothing.
         root = self.tmp / "proj"
         ws = root / ".silkgate" / "sandboxes" / "n1"
         ws.mkdir(parents=True)
         base = {"name": "n1", "repo_root": str(root), "workspace": str(ws)}
-        gt._reap_derived_workspace({**base})                          # no flag
-        self.assertTrue(ws.exists())
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):                         # flag, wrong path
-            gt._reap_derived_workspace({**base, "workspace_derived": True,
-                                        "workspace": str(self.tmp)})
-        self.assertTrue(self.tmp.exists())
-        self.assertIn("not this session's derived workspace", err.getvalue())
-        gt._reap_derived_workspace({**base, "workspace_derived": True})
-        self.assertFalse(ws.exists())
+        for label, meta, target, survives, said in (
+                ("no flag", base, ws, True, ""),
+                ("flag, a foreign path", {**base, "workspace_derived": True,
+                                          "workspace": str(self.tmp)},
+                 self.tmp, True, "not this session's derived workspace"),
+                ("flag and the derived path", {**base, "workspace_derived": True},
+                 ws, False, "")):
+            with self.subTest(label):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    gt._reap_derived_workspace(meta)
+                self.assertEqual(target.exists(), survives)
+                self.assertIn(said, err.getvalue())
 
     # --- wiring ------------------------------------------------------------------
 
@@ -1639,7 +1589,7 @@ class TestBranchGuards(GitRepoCase):
                 _seen["spec"], _seen["name"] = spec, name
                 raise SystemExit(42)                # stop before any proxy/msb work
 
-            with mock.patch.object(sys, "argv", ["silkgate"] + argv), \
+            with self.subTest(argv[0]), mock.patch.object(sys, "argv", ["silkgate"] + argv), \
                     mock.patch.object(gt, "_branch_spec", lambda *a: fake_spec), \
                     mock.patch.object(gt, "_branch_workspace", spy), \
                     self.no_preflight(), self.assertRaises(SystemExit) as caught:
@@ -1702,30 +1652,6 @@ class TestHarvestWiring(CliCase):
             pkg.main.main()
         return caught.exception.code, calls, seen.get("meta")
 
-    def test_run_harvests_from_the_launch_spec_when_meta_vanishes(self):
-        # With meta.json unreadable mid-run, the fallback meta must still carry
-        # branch, base, and workspace, or the harvest raises inside the finally and
-        # teardown never runs, leaking the sandbox.
-        code, calls, meta = self.drive_run(harvest_ok=True, meta_on_disk=False)
-        self.assertEqual(code, 0)
-        self.assertEqual(meta["branch"], "nb")
-        self.assertEqual(meta["base"], "0" * 40)
-        self.assertEqual(meta["workspace"], str(self.tmp / "ws"))
-        self.assertIn("teardown", calls)
-
-    def test_run_harvests_before_teardown_and_reaps_on_success(self):
-        # Harvest first: the guest's gitdir dies with the VM at teardown.
-        code, calls, meta = self.drive_run(harvest_ok=True)
-        self.assertEqual(code, 0)
-        self.assertEqual(calls, ["harvest", "teardown", "reap"])
-        self.assertEqual(meta["branch"], "nb")
-
-    def test_run_exits_1_and_keeps_the_workspace_when_harvest_fails(self):
-        # run_guest returned 0; the failed banking must not let that green run mask it.
-        code, calls, _ = self.drive_run(harvest_ok=False)
-        self.assertEqual(code, 1)
-        self.assertEqual(calls, ["harvest", "teardown"])
-
     def drive_down(self, *, harvest_ok):
         """`down NAME` with the same seams -> (SystemExit code or None, ordered calls)."""
         calls = []
@@ -1752,62 +1678,32 @@ class TestHarvestWiring(CliCase):
                 return caught.code, calls
         return None, calls
 
-    def test_down_reaps_and_exits_normally_when_harvest_banks(self):
-        code, calls = self.drive_down(harvest_ok=True)
-        self.assertIsNone(code)
-        self.assertEqual(calls, ["harvest", "teardown", "reap"])
+    def test_harvest_gates_the_reap_and_the_exit(self):
+        # Harvest first: the guest's gitdir dies with the VM at teardown. A failed
+        # banking keeps the workspace, and a green guest run must not mask it.
+        for label, drive, harvest_ok, code, calls in (
+                ("run, banked", self.drive_run, True, 0, ["harvest", "teardown", "reap"]),
+                ("run, failed", self.drive_run, False, 1, ["harvest", "teardown"]),
+                ("down, banked", self.drive_down, True, None, ["harvest", "teardown", "reap"]),
+                ("down, failed", self.drive_down, False, 1, ["harvest", "teardown"])):
+            with self.subTest(label):
+                self.assertEqual(drive(harvest_ok=harvest_ok)[:2], (code, calls))
 
-    def test_down_exits_1_and_keeps_the_workspace_when_harvest_fails(self):
-        code, calls = self.drive_down(harvest_ok=False)
-        self.assertEqual(code, 1)
-        self.assertEqual(calls, ["harvest", "teardown"])
+    def test_run_harvests_from_the_launch_spec_when_meta_vanishes(self):
+        # With meta.json unreadable mid-run, the fallback meta must still carry
+        # branch, base, and workspace, or the harvest raises inside the finally and
+        # teardown never runs, leaking the sandbox.
+        code, calls, meta = self.drive_run(harvest_ok=True, meta_on_disk=False)
+        self.assertEqual(code, 0)
+        self.assertEqual(meta["branch"], "nb")
+        self.assertEqual(meta["base"], "0" * 40)
+        self.assertEqual(meta["workspace"], str(self.tmp / "ws"))
+        self.assertIn("teardown", calls)
 
 
 class TestCheckoutSessions(GitRepoCase):
     """--checkout [REF]: a disposable, guest-local checkout of the enclosing repo, with
     --branch layered on top of the same validation and mounts."""
-
-    # --- flag surface, no git needed ------------------------------------------
-
-    def test_checkout_needs_the_git_profile(self):
-        self.argv_refuses("--with git", ["run", "--checkout", "--", "true"])
-        self.argv_refuses("--with git", ["up", "--name", "co1", "--checkout"])
-
-    def test_checkout_owns_its_guest_env(self):
-        self.argv_refuses("conflicts with --checkout",
-                          ["run", "--with", "git", "--checkout",
-                           "-e", "GIT_DIR=/x", "--", "true"])
-        self.argv_refuses("conflicts with --checkout",
-                          ["up", "--name", "co2", "--with", "git", "--checkout",
-                           "-e", "GIT_WORK_TREE=/x"])
-
-    def test_checkout_owns_workspace_against_mounts(self):
-        d = str(self.tmp)
-        for dst in ("/workspace", "/workspace/sub"):
-            self.argv_refuses("owns /workspace",
-                              ["run", "--checkout", "-v", f"{d}:{dst}", "--", "true"])
-
-    def test_ref_charset_precheck_needs_no_git(self):
-        for bad in ("-x", "a b", "a\tb"):
-            self.refuses("invalid ref", gt._checkout_spec, bad, self.git_profile(), [])
-
-    def test_run_and_up_demand_host_git(self):
-        # preflight must name git before any repo probe runs.
-        for argv in (["run", "--checkout", "--", "true"],
-                     ["up", "--name", "co3", "--checkout"]):
-            seen = []
-
-            def spy(*binaries):
-                seen.extend(binaries)
-                raise SystemExit(42)
-
-            with mock.patch.object(con, "preflight", spy), \
-                    mock.patch.object(sys, "argv", ["silkgate"] + argv), \
-                    contextlib.redirect_stderr(io.StringIO()), \
-                    self.assertRaises(SystemExit) as caught:
-                pkg.main.main()
-            self.assertEqual(caught.exception.code, 42, argv)
-            self.assertIn("git", seen, argv)
 
     # --- repo validation, real git --------------------------------------------
 
@@ -1819,37 +1715,19 @@ class TestCheckoutSessions(GitRepoCase):
                        check=True, capture_output=True, env=_git_env())
         subprocess.run(["git", "-C", str(root), "branch", "keep"],
                        check=True, capture_output=True, env=_git_env())
-        subprocess.run(["git", "-C", str(root), "-c", "user.name=t",
-                        "-c", "user.email=t@t.invalid", "commit", "-q",
-                        "--allow-empty", "-m", "second"], check=True, capture_output=True,
-                       env=_git_env())
-        head = self._rev(root)
+        self._commit(root, "second")
         with self._cwd(root):
             bare = gt._checkout_spec("HEAD", self.git_profile(), [])
-            self.assertEqual(bare["base"], head)
+            self.assertEqual(bare["base"], self._rev(root))
             for ref in ("v1", "keep", first, first[:10]):    # tag, branch, sha, short sha
-                spec = gt._checkout_spec(ref, self.git_profile(), [])
-                self.assertEqual(spec["base"], first, ref)
-                self.assertEqual(spec["checkout"], ref)
+                with self.subTest(ref=ref):
+                    spec = gt._checkout_spec(ref, self.git_profile(), [])
+                    self.assertEqual(spec["base"], first)
+                    self.assertEqual(spec["checkout"], ref)
         self.assertEqual(Path(bare["git_dir"]), (root / ".git").resolve())
         self.assertEqual(Path(bare["repo_root"]), root.resolve())
         self.assertNotIn("branch", bare)
         self.assertNotIn("workspace_derived", bare)
-
-    @unittest.skipUnless(shutil.which("git"), "these drive a real repository")
-    def test_a_bad_ref_dies_naming_it(self):
-        with self._cwd(self._repo()):
-            message = self.refuses("cannot resolve", gt._checkout_spec, "nope",
-                                   self.git_profile(), [])
-        self.assertIn("'nope'", message)
-
-    @unittest.skipUnless(shutil.which("git"), "these drive a real repository")
-    def test_checkout_spec_dies_outside_a_repo(self):
-        empty = self.tmp / "empty"
-        empty.mkdir()
-        with self._cwd(empty):
-            self.refuses("inside a git work tree", gt._checkout_spec, "HEAD",
-                         self.git_profile(), [])
 
     @unittest.skipUnless(shutil.which("git"), "these drive a real repository")
     def test_checkout_leaves_info_exclude_alone(self):
@@ -1867,16 +1745,12 @@ class TestCheckoutSessions(GitRepoCase):
     def test_branch_base_is_the_checkout_ref_or_head(self):
         root = self._repo()
         first = self._rev(root)
-        subprocess.run(["git", "-C", str(root), "-c", "user.name=t",
-                        "-c", "user.email=t@t.invalid", "commit", "-q",
-                        "--allow-empty", "-m", "second"], check=True, capture_output=True,
-                       env=_git_env())
-        head = self._rev(root)
+        self._commit(root, "second")
         with self._cwd(root):
             based = gt._branch_spec("agent/x", self.git_profile(), [], first)
             plain = gt._branch_spec("agent/y", self.git_profile(), [])
         self.assertEqual(based["base"], first)
-        self.assertEqual(plain["base"], head)
+        self.assertEqual(plain["base"], self._rev(root))
 
     def test_run_wires_the_checkout_ref_into_branch_spec(self):
         seen = {}
@@ -1888,7 +1762,7 @@ class TestCheckoutSessions(GitRepoCase):
         for argv, ref in ((["run", "--with", "git", "--branch", "nb",
                             "--checkout", "abc123", "--", "true"], "abc123"),
                           (["run", "--with", "git", "--branch", "nb", "--", "true"], "HEAD")):
-            with mock.patch.object(sys, "argv", ["silkgate"] + argv), \
+            with self.subTest(ref), mock.patch.object(sys, "argv", ["silkgate"] + argv), \
                     mock.patch.object(gt, "_branch_spec", spy), \
                     self.no_preflight(), self.assertRaises(SystemExit) as caught:
                 pkg.main.main()
@@ -1964,6 +1838,9 @@ class TestGithubProfiles(CliCase):
     every body, the grant governs each smart-HTTP leg whatever the --with order, and
     the image-baked credential stubs stay URL-scoped."""
 
+    READ = "github-read:some/repo"
+    WRITE = "github-write:some/repo"
+
     def compose(self, *specs):
         with contextlib.redirect_stderr(io.StringIO()):        # supersedes announcements
             return prof.load_ruleset(prof.compose_rules(prof.resolve_profiles(list(specs))))
@@ -1973,72 +1850,72 @@ class TestGithubProfiles(CliCase):
     def test_read_grant_admits_nothing_a_push_needs(self):
         # The grant alone, and the whole session shape with the floor beneath it: the
         # invariant is about the composed policy, not one file.
-        for rs in (self.compose("github-read:some/repo"),
-                   self.compose("git", "github", "github-read:some/repo")):
-            for form in ("some/repo", "some/repo.git"):
-                adv = rs.match("github.com", f"/{form}/info/refs", "GET")
-                self.assertIsNotNone(adv, form)
-                self.assertFalse(adv.query_ok("service", "git-receive-pack"),
-                                 "a receive-pack advertisement must be stripped to dumb-http")
-                for method in ("POST", "GET"):
-                    self.assertIsNone(
-                        rs.match("github.com", f"/{form}/git-receive-pack", method),
-                        f"{method} git-receive-pack must match no rule")
-            self.assertFalse(any("s3.amazonaws.com" in r.raw for r in rs.rules),
-                             "read grant must hold no S3 upload rule")
-            # The lfs.github.com action-href line carries no inject_auth, so it
-            # grants nothing credentialed: the batch/action split does not widen read.
-            lfs = rs.match("lfs.github.com", "/some/repo/objects/someoid/verify",
-                           "POST")
-            self.assertIsNone(lfs.inject_auth,
-                              "the lfs action-href line must stay uncredentialed")
-            api = rs.match("api.github.com", "/repos/some/repo/contents/x", "GET")
-            self.assertEqual(api.methods, {"GET"})
-            for method in ("POST", "PUT", "PATCH", "DELETE"):
-                self.assertIsNone(
-                    rs.match("api.github.com", "/repos/some/repo/contents/x", method))
-            root = rs.match("api.github.com", "/repos/some/repo", "GET")
-            self.assertEqual(root.methods, {"GET"})
-            for method in ("POST", "PUT", "PATCH", "DELETE"):
-                self.assertIsNone(
-                    rs.match("api.github.com", "/repos/some/repo", method),
-                    f"{method} on the bare repo root must stay read-only")
+        for specs in ((self.READ,), ("git", "github", self.READ)):
+            with self.subTest(specs=specs):
+                rs = self.compose(*specs)
+                for form in ("some/repo", "some/repo.git"):
+                    adv = rs.match("github.com", f"/{form}/info/refs", "GET")
+                    self.assertIsNotNone(adv, form)
+                    self.assertFalse(adv.query_ok("service", "git-receive-pack"),
+                                     "a receive-pack advertisement must be stripped to "
+                                     "dumb-http")
+                    for method in ("POST", "GET"):
+                        self.assertIsNone(
+                            rs.match("github.com", f"/{form}/git-receive-pack", method),
+                            f"{method} git-receive-pack must match no rule")
+                self.assertFalse(any("s3.amazonaws.com" in r.raw for r in rs.rules),
+                                 "read grant must hold no S3 upload rule")
+                # The lfs.github.com action-href line carries no inject_auth, so it
+                # grants nothing credentialed: the batch/action split does not widen read.
+                lfs = rs.match("lfs.github.com", "/some/repo/objects/someoid/verify",
+                               "POST")
+                self.assertIsNone(lfs.inject_auth,
+                                  "the lfs action-href line must stay uncredentialed")
+                for path in ("/repos/some/repo/contents/x", "/repos/some/repo"):
+                    self.assertEqual(rs.match("api.github.com", path, "GET").methods,
+                                     {"GET"}, path)
+                    for method in ("POST", "PUT", "PATCH", "DELETE"):
+                        self.assertIsNone(rs.match("api.github.com", path, method),
+                                          f"{method} {path} must stay read-only")
 
     def test_read_grant_covers_fetch_with_the_credential(self):
-        rs = self.compose("github-read:some/repo")
+        rs = self.compose(self.READ)
         for form in ("some/repo", "some/repo.git"):
-            adv = rs.match("github.com", f"/{form}/info/refs", "GET")
-            self.assertEqual(adv.inject_auth, "github", form)
-            self.assertTrue(adv.query_ok("service", "git-upload-pack"))
-            self.assertTrue(adv.header_ok("git-protocol", "version=2"))
-            up = rs.match("github.com", f"/{form}/git-upload-pack", "POST")
-            self.assertEqual(up.inject_auth, "github", form)
-            self.assertTrue(up.header_ok("content-type",
-                                         "application/x-git-upload-pack-request"))
-            batch = rs.match("github.com", f"/{form}/info/lfs/objects/batch", "POST")
-            self.assertEqual(batch.inject_auth, "github", form)
-            self.assertTrue(batch.header_ok("content-type",
-                                            "application/vnd.git-lfs+json; charset=utf-8"))
-            self.assertTrue(batch.header_ok("accept", "application/vnd.git-lfs+json"))
+            with self.subTest(form):
+                adv = rs.match("github.com", f"/{form}/info/refs", "GET")
+                self.assertEqual(adv.inject_auth, "github")
+                self.assertTrue(adv.query_ok("service", "git-upload-pack"))
+                self.assertTrue(adv.header_ok("git-protocol", "version=2"))
+                up = rs.match("github.com", f"/{form}/git-upload-pack", "POST")
+                self.assertEqual(up.inject_auth, "github")
+                self.assertTrue(up.header_ok("content-type",
+                                             "application/x-git-upload-pack-request"))
+                batch = rs.match("github.com", f"/{form}/info/lfs/objects/batch", "POST")
+                self.assertEqual(batch.inject_auth, "github")
+                self.assertTrue(batch.header_ok("content-type",
+                                                "application/vnd.git-lfs+json; charset=utf-8"))
+                self.assertTrue(batch.header_ok("accept", "application/vnd.git-lfs+json"))
 
     # --- the write grant: push, and its caps ---
 
     def test_write_grant_admits_push(self):
-        rs = self.compose("github-write:some/repo")
+        rs = self.compose(self.WRITE)
         for form in ("some/repo", "some/repo.git"):
-            adv = rs.match("github.com", f"/{form}/info/refs", "GET")
-            self.assertEqual(adv.inject_auth, "github", form)
-            self.assertTrue(adv.query_ok("service", "git-receive-pack"),
-                            "the regex q: form must admit the receive-pack advertisement")
-            self.assertTrue(adv.query_ok("service", "git-upload-pack"))
-            self.assertFalse(adv.query_ok("service", "git-evil-pack"))
-            rp = rs.match("github.com", f"/{form}/git-receive-pack", "POST")
-            self.assertEqual(rp.inject_auth, "github", form)
-            self.assertTrue(rp.header_ok("content-type",
-                                         "application/x-git-receive-pack-request"))
-            self.assertTrue(rp.header_ok("accept", "application/x-git-receive-pack-result"))
-            # push negotiates protocol v0: the pin is deliberately absent
-            self.assertFalse(rp.header_ok("git-protocol", "version=2"), form)
+            with self.subTest(form):
+                adv = rs.match("github.com", f"/{form}/info/refs", "GET")
+                self.assertEqual(adv.inject_auth, "github")
+                self.assertTrue(adv.query_ok("service", "git-receive-pack"),
+                                "the regex q: form must admit the receive-pack advertisement")
+                self.assertTrue(adv.query_ok("service", "git-upload-pack"))
+                self.assertFalse(adv.query_ok("service", "git-evil-pack"))
+                rp = rs.match("github.com", f"/{form}/git-receive-pack", "POST")
+                self.assertEqual(rp.inject_auth, "github")
+                self.assertTrue(rp.header_ok("content-type",
+                                             "application/x-git-receive-pack-request"))
+                self.assertTrue(rp.header_ok("accept",
+                                             "application/x-git-receive-pack-result"))
+                # push negotiates protocol v0: the pin is deliberately absent
+                self.assertFalse(rp.header_ok("git-protocol", "version=2"))
         locks = rs.match("github.com", "/some/repo/info/lfs/locks", "POST")
         self.assertEqual(locks.inject_auth, "github", "info/lfs/** must cover locks")
         api = rs.match("api.github.com", "/repos/some/repo/pulls/1/merge", "PUT")
@@ -2050,65 +1927,67 @@ class TestGithubProfiles(CliCase):
     def test_api_repo_root_matches_without_a_trailing_segment(self):
         # repos/{arg}/** compiles to a pattern whose literal slash must be present,
         # so GET api.github.com/repos/OWNER/REPO rides the bare repos/{arg} line.
-        root = self.compose("github-read:some/repo").match(
-            "api.github.com", "/repos/some/repo", "GET")
-        self.assertIsNotNone(root, "the bare repo root must match under read")
-        self.assertEqual(root.methods, {"GET"})
-        self.assertEqual(root.inject_auth, "github")
-        rw = self.compose("github-write:some/repo")
-        for method in ("GET", "POST", "PUT", "PATCH", "DELETE"):
-            got = rw.match("api.github.com", "/repos/some/repo", method)
-            self.assertIsNotNone(got, f"{method} on the bare repo root under write")
-            self.assertEqual(got.inject_auth, "github", method)
+        for spec, methods in ((self.READ, ("GET",)),
+                              (self.WRITE, ("GET", "POST", "PUT", "PATCH", "DELETE"))):
+            rs = self.compose(spec)
+            for method in methods:
+                with self.subTest(spec=spec, method=method):
+                    got = rs.match("api.github.com", "/repos/some/repo", method)
+                    self.assertIsNotNone(got)
+                    self.assertEqual(got.inject_auth, "github")
 
     def test_api_rules_forward_user_agent_and_accept(self):
         # GitHub REST answers 403 "User-Agent required" without one, and accept
         # selects the API media type; neither is baseline, so the api lines opt in.
-        for spec in ("github-read:some/repo", "github-write:some/repo"):
+        for spec in (self.READ, self.WRITE):
             rs = self.compose(spec)
             for path in ("/repos/some/repo", "/repos/some/repo/contents/x"):
-                rule = rs.match("api.github.com", path, "GET")
-                label = f"{spec}: {path}"
-                self.assertTrue(rule.header_ok("user-agent", "git/2.45.0"), label)
-                self.assertTrue(rule.header_ok("accept", "application/vnd.github+json"),
-                                label)
-                self.assertFalse(rule.header_ok("user-agent", ""),
-                                 f"{label}: the ~.+ pin wants a non-empty value")
-                self.assertFalse(rule.header_ok("x-exfil", "data"),
-                                 f"{label}: the pins must not widen to h:*")
+                with self.subTest(spec=spec, path=path):
+                    rule = rs.match("api.github.com", path, "GET")
+                    self.assertTrue(rule.header_ok("user-agent", "git/2.45.0"))
+                    self.assertTrue(rule.header_ok("accept", "application/vnd.github+json"))
+                    self.assertFalse(rule.header_ok("user-agent", ""),
+                                     "the ~.+ pin wants a non-empty value")
+                    self.assertFalse(rule.header_ok("x-exfil", "data"),
+                                     "the pins must not widen to h:*")
 
     def test_every_body_bearing_rule_pins_max_body(self):
-        for specs in (("git", "github", "github-read:some/repo"),
-                      ("git", "github", "github-write:some/repo")):
-            rs = self.compose(*specs)
-            for r in rs.rules:
+        for specs in (("git", "github", self.READ), ("git", "github", self.WRITE)):
+            for r in self.compose(*specs).rules:
                 if r.methods & {"POST", "PUT", "PATCH", "DELETE"}:
-                    self.assertGreater(r.max_body, 0, f"{specs}: {r.raw}")
+                    with self.subTest(specs=specs, rule=r.raw):
+                        self.assertGreater(r.max_body, 0)
+
+    MIB = 1024 * 1024
+    BODY_CAPS = [
+        # (spec, host, path, method, the documented cap)
+        (WRITE, "github.com", "/some/repo/git-upload-pack", "POST", MIB),
+        (WRITE, "github.com", "/some/repo/git-receive-pack", "POST", 64 * MIB),
+        (WRITE, "github.com", "/some/repo/info/lfs/objects/batch", "POST", MIB),
+        (WRITE, "lfs.github.com", "/some/repo/objects/batch", "POST", MIB),
+        (WRITE, "api.github.com", "/repos/some/repo/issues", "POST", MIB),
+        (WRITE, "github-cloud.s3.amazonaws.com", "/bucket/key", "PUT", 1024 * MIB),
+        (READ, "github.com", "/some/repo/git-upload-pack", "POST", MIB),
+        (READ, "github.com", "/some/repo/info/lfs/objects/batch", "POST", MIB),
+        (READ, "lfs.github.com", "/some/repo/objects/batch", "POST", MIB),
+    ]
 
     def test_body_caps_are_the_documented_sizes(self):
-        mib = 1024 * 1024
-        rs = self.compose("github-write:some/repo")
-        self.assertEqual(rs.match("github.com", "/some/repo/git-upload-pack", "POST").max_body, mib)
-        self.assertEqual(rs.match("github.com", "/some/repo/git-receive-pack", "POST").max_body, 64 * mib)
-        self.assertEqual(rs.match("github.com", "/some/repo/info/lfs/objects/batch", "POST").max_body, mib)
-        self.assertEqual(rs.match("lfs.github.com", "/some/repo/objects/batch", "POST").max_body, mib)
-        self.assertEqual(rs.match("api.github.com", "/repos/some/repo/issues", "POST").max_body, mib)
-        self.assertEqual(rs.match("github-cloud.s3.amazonaws.com", "/bucket/key", "PUT").max_body, 1024 * mib)
-        rr = self.compose("github-read:some/repo")
-        self.assertEqual(rr.match("github.com", "/some/repo/git-upload-pack", "POST").max_body, mib)
-        self.assertEqual(rr.match("github.com", "/some/repo/info/lfs/objects/batch", "POST").max_body, mib)
-        self.assertEqual(rr.match("lfs.github.com", "/some/repo/objects/batch", "POST").max_body, mib)
+        for spec, host, path, method, cap in self.BODY_CAPS:
+            with self.subTest(spec=spec, host=host, path=path):
+                self.assertEqual(self.compose(spec).match(host, path, method).max_body, cap)
 
     # --- storage endpoints authorize themselves ---
 
     def test_storage_rules_carry_no_credential(self):
-        for spec in ("github-read:some/repo", "github-write:some/repo"):
-            rs = self.compose(spec)
-            cdn = rs.match("github-cloud.githubusercontent.com", "/x/y", "GET")
-            self.assertIsNotNone(cdn, spec)
-            self.assertIsNone(cdn.inject_auth, spec)
-            self.assertTrue(cdn.allow_query, spec)
-        s3 = self.compose("github-write:some/repo").match(
+        for spec in (self.READ, self.WRITE):
+            with self.subTest(spec):
+                cdn = self.compose(spec).match("github-cloud.githubusercontent.com",
+                                               "/x/y", "GET")
+                self.assertIsNotNone(cdn)
+                self.assertIsNone(cdn.inject_auth)
+                self.assertTrue(cdn.allow_query)
+        s3 = self.compose(self.WRITE).match(
             "github-cloud.s3.amazonaws.com", "/bucket/key", "PUT")
         self.assertIsNone(s3.inject_auth, "S3 carries its own SigV4 Authorization")
         self.assertTrue(s3.allow_query)
@@ -2116,18 +1995,19 @@ class TestGithubProfiles(CliCase):
     def test_s3_upload_rule_forwards_the_sigv4_headers(self):
         # The upload authorizes itself with SigV4 carried in request headers; strip
         # any of them and S3 answers 403 Authorization error. h:* is deliberate.
-        s3 = self.compose("github-write:some/repo").match(
+        s3 = self.compose(self.WRITE).match(
             "github-cloud.s3.amazonaws.com", "/bucket/key", "PUT")
         self.assertTrue(s3.allow_all_headers)
         for name in ("authorization", "x-amz-content-sha256", "x-amz-date",
                      "user-agent", "accept-encoding"):
             self.assertTrue(s3.header_ok(name, "value"), name)
         # The presigned download host stays query-only: no header widening there.
-        for spec in ("github-read:some/repo", "github-write:some/repo"):
-            cdn = self.compose(spec).match(
-                "github-cloud.githubusercontent.com", "/x/y", "GET")
-            self.assertFalse(cdn.allow_all_headers, spec)
-            self.assertFalse(cdn.header_ok("authorization", "AWS4-HMAC-SHA256 x"), spec)
+        for spec in (self.READ, self.WRITE):
+            with self.subTest(spec):
+                cdn = self.compose(spec).match(
+                    "github-cloud.githubusercontent.com", "/x/y", "GET")
+                self.assertFalse(cdn.allow_all_headers)
+                self.assertFalse(cdn.header_ok("authorization", "AWS4-HMAC-SHA256 x"))
 
     def test_lfs_host_injects_the_batch_and_passes_action_tokens(self):
         # git-lfs sometimes derives lfs.github.com as its batch endpoint, so the
@@ -2137,40 +2017,37 @@ class TestGithubProfiles(CliCase):
         # line must sit above the no-inject catch-all. lfs.github.com sits behind
         # the same front door as api.github.com — no User-Agent, no service — so
         # both lines forward user-agent.
-        for spec in ("github-read:some/repo", "github-write:some/repo"):
-            rs = self.compose(spec)
-            batch = rs.match("lfs.github.com", "/some/repo/objects/batch", "POST")
-            self.assertEqual(batch.inject_auth, "github", spec)
-            self.assertTrue(batch.header_ok("user-agent", "git-lfs/3.5.1"), spec)
-            verify = rs.match("lfs.github.com", "/some/repo/objects/someoid/verify",
-                              "POST")
-            self.assertIsNone(verify.inject_auth,
-                              f"{spec}: an action token must pass untouched")
-            self.assertTrue(verify.header_ok("authorization", "Basic action-token"),
-                            spec)
-            self.assertTrue(verify.header_ok("accept", "application/vnd.git-lfs+json"),
-                            spec)
-            self.assertTrue(verify.header_ok("user-agent", "git-lfs/3.5.1"),
-                            f"{spec}: GitHub answers 403 without a User-Agent")
-            self.assertFalse(verify.header_ok("x-exfil", "data"),
-                             f"{spec}: the pins must not widen to h:*")
+        for spec in (self.READ, self.WRITE):
+            with self.subTest(spec):
+                rs = self.compose(spec)
+                batch = rs.match("lfs.github.com", "/some/repo/objects/batch", "POST")
+                self.assertEqual(batch.inject_auth, "github")
+                self.assertTrue(batch.header_ok("user-agent", "git-lfs/3.5.1"))
+                verify = rs.match("lfs.github.com", "/some/repo/objects/someoid/verify",
+                                  "POST")
+                self.assertIsNone(verify.inject_auth, "an action token must pass untouched")
+                self.assertTrue(verify.header_ok("authorization", "Basic action-token"))
+                self.assertTrue(verify.header_ok("accept", "application/vnd.git-lfs+json"))
+                self.assertTrue(verify.header_ok("user-agent", "git-lfs/3.5.1"),
+                                "GitHub answers 403 without a User-Agent")
+                self.assertFalse(verify.header_ok("x-exfil", "data"),
+                                 "the pins must not widen to h:*")
 
     # --- composition: the grant governs in every --with order ---
 
     def test_grant_governs_every_smart_http_leg_in_every_with_order(self):
-        for grant, legs in (("github-read:some/repo", ("git-upload-pack",)),
-                            ("github-write:some/repo", ("git-upload-pack",
-                                                        "git-receive-pack"))):
+        for grant, legs in ((self.READ, ("git-upload-pack",)),
+                            (self.WRITE, ("git-upload-pack", "git-receive-pack"))):
             for order in itertools.permutations(["git", "github", grant]):
-                rs = self.compose(*order)
-                label = " ".join(order)
-                adv = rs.match("github.com", "/some/repo/info/refs", "GET")
-                self.assertIsNotNone(adv, label)
-                self.assertEqual(adv.inject_auth, "github", label)
-                for leg in legs:
-                    got = rs.match("github.com", f"/some/repo/{leg}", "POST")
-                    self.assertIsNotNone(got, f"{label}: {leg}")
-                    self.assertEqual(got.inject_auth, "github", f"{label}: {leg}")
+                with self.subTest(order=order):
+                    rs = self.compose(*order)
+                    adv = rs.match("github.com", "/some/repo/info/refs", "GET")
+                    self.assertIsNotNone(adv)
+                    self.assertEqual(adv.inject_auth, "github")
+                    for leg in legs:
+                        got = rs.match("github.com", f"/some/repo/{leg}", "POST")
+                        self.assertIsNotNone(got, leg)
+                        self.assertEqual(got.inject_auth, "github", leg)
 
     def test_write_supersedes_read_for_the_same_arg_only(self):
         with contextlib.redirect_stderr(io.StringIO()):
@@ -2183,18 +2060,21 @@ class TestGithubProfiles(CliCase):
     # --- the arg contract ---
 
     def test_arg_pattern_wants_exactly_owner_slash_repo(self):
-        self.refuses("requires an argument", prof.resolve_profiles, ["github-read"])
-        self.refuses("does not match", prof.resolve_profiles, ["github-read:noslash"])
-        self.refuses("does not match", prof.resolve_profiles, ["github-write:a/b/c"])
-        self.refuses("does not match", prof.resolve_profiles, ["github-read:a/b?x=1"])
+        for spec, needle in (("github-read", "requires an argument"),
+                             ("github-read:noslash", "does not match"),
+                             ("github-write:a/b/c", "does not match"),
+                             ("github-read:a/b?x=1", "does not match")):
+            with self.subTest(spec):
+                self.refuses(needle, prof.resolve_profiles, [spec])
 
     def test_traversal_arg_composes_dead_rules_not_wider_ones(self):
         # '..' passes the charset, but the addon matches normalized paths, in which
         # '..' never survives — so the literal patterns it lands in match nothing.
         rs = self.compose("github-read:../x")
-        self.assertIsNone(rs.match("github.com", "/x/info/refs", "GET"))
-        self.assertIsNone(rs.match("api.github.com", "/repos/x", "GET"))
-        self.assertIsNone(rs.match("api.github.com", "/x", "GET"))
+        for host, path in (("github.com", "/x/info/refs"), ("api.github.com", "/repos/x"),
+                           ("api.github.com", "/x")):
+            with self.subTest(host=host, path=path):
+                self.assertIsNone(rs.match(host, path, "GET"))
 
     # --- the image-baked credential stubs ---
 
@@ -2256,17 +2136,19 @@ class TestMountProvisioning(CliCase):
     def test_mounts_reach_msb_meta_and_brief(self):
         project = self.tmp / "project"
         project.mkdir()
+        expected = [f"{project}:/data:ro", f"{project}:/workspace:rw"]
         for argv in (["run", "-v", f"{project}:/data", "-v", f"{project}:/workspace:rw",
                       "--", "true"],
                      ["up", "--name", "prov1", "-v", f"{project}:/data",
                       "-v", f"{project}:/workspace:rw"]):
-            seen = self.provision_capture(argv)
-            expected = [f"{project}:/data:ro", f"{project}:/workspace:rw"]
-            self.assertEqual(seen["mounts"], expected, argv)
-            self.assertEqual(seen["meta"]["mounts"], expected, argv)
-            self.assertIsNone(seen["ws"], argv)
-            self.assertIn("What you leave in `/workspace` is the deliverable", seen["context"], argv)
-            self.assertIn("`/data`: read-only", seen["context"], argv)
+            with self.subTest(argv[0]):
+                seen = self.provision_capture(argv)
+                self.assertEqual(seen["mounts"], expected)
+                self.assertEqual(seen["meta"]["mounts"], expected)
+                self.assertIsNone(seen["ws"])
+                self.assertIn("What you leave in `/workspace` is the deliverable",
+                              seen["context"])
+                self.assertIn("`/data`: read-only", seen["context"])
 
     def test_no_mounts_records_no_mounts_key(self):
         seen = self.provision_capture(["run", "--", "true"])
@@ -2275,11 +2157,11 @@ class TestMountProvisioning(CliCase):
         self.assertIn("No host directory is mounted", seen["context"])
 
 
-class TestMemoryFlag(CliCase):
-    """--memory sizes the guest microVM. The size must land in the msb create argv as
-    -m SIZE — nothing ever recreates a sandbox from session metadata, so that argv is
-    the flag's whole effect — and a size msb would not parse must die at the command
-    line, before any sandbox work starts."""
+class TestGuestSizeFlags(CliCase):
+    """--memory and --cpus size the guest microVM. Each must land in the msb create argv,
+    as -m SIZE and -c COUNT: nothing ever recreates a sandbox from session metadata, so
+    that argv is the flags' whole effect. Malformed values die at parse time
+    (TestParseTimeRefusals)."""
 
     def create_argv(self, argv):
         """The exact msb create argv a run/up composes, captured at the call and the
@@ -2309,183 +2191,76 @@ class TestMemoryFlag(CliCase):
         self.assertEqual(caught.exception.code, 42, argv)
         return seen["argv"]
 
-    def test_memory_lands_in_msb_create_for_run_and_up(self):
-        for argv in (["run", "--memory", "512M", "--", "true"],
-                     ["up", "--memory", "512M"]):
-            created = self.create_argv(argv)
-            self.assertIn(("-m", "512M"), list(zip(created, created[1:])), argv)
-
-    def test_no_flag_defaults_to_1g(self):
-        for argv in (["run", "--", "true"], ["up"]):
-            created = self.create_argv(argv)
-            self.assertIn(("-m", "1G"), list(zip(created, created[1:])), argv)
-
-    def test_an_explicit_memory_overrides_the_default(self):
-        for argv in (["run", "--memory", "2G", "--", "true"],
-                     ["up", "--memory", "2G"]):
-            created = self.create_argv(argv)
-            pairs = list(zip(created, created[1:]))
-            self.assertIn(("-m", "2G"), pairs, argv)
-            self.assertNotIn(("-m", "1G"), pairs, argv)
-
-    def test_the_builder_itself_defaults_to_no_dash_m(self):
-        with mock.patch.object(vm, "_msb", lambda: "msb"):
-            created = vm.msb_create_argv("sg-x", "img", 8090, memory="1G")
-            self.assertIn(("-m", "1G"), list(zip(created, created[1:])))
-            self.assertNotIn("-m", vm.msb_create_argv("sg-x", "img", 8090))
-
-    def test_the_shape_msb_documents_survives_parsing(self):
-        for size in ("512M", "1G", "8G", "16384M"):
-            self.assertEqual(pkg.main._memory_arg(size), size)
-
-    def test_a_malformed_size_dies_at_the_command_line(self):
-        # Exit code 2 is argparse's, raised while parsing — structurally before any
-        # proxy, image, or msb work, which is why nothing here needs a mock.
-        for bad in ("512", "1g", "1.5G", "G", "512MB", "1 G", "-1G", ""):
-            self.refuses_argv("invalid memory size", "--memory",
-                              ["run", f"--memory={bad}", "--", "true"])
-            self.refuses_argv("invalid memory size", "--memory",
-                              ["up", f"--memory={bad}"])
+    def test_the_flags_land_in_msb_create(self):
+        # The CLI's own default formula, recomputed here so the pin holds on any host.
+        cpus = str(max(1, (os.cpu_count() or 2) // 2))
+        other = str(int(cpus) + 1)                  # any count the default is not
+        for flags, present, absent in (
+                ([], [("-m", "1G"), ("-c", cpus)], []),
+                (["--memory", "512M"], [("-m", "512M")], [("-m", "1G")]),
+                (["--memory", "2G"], [("-m", "2G")], [("-m", "1G")]),
+                (["--cpus", other], [("-c", other)], [("-c", cpus)]),
+                (["--memory", "512M", "--cpus", "2"], [("-m", "512M"), ("-c", "2")], [])):
+            for argv in (["run", *flags, "--", "true"], ["up", *flags]):
+                with self.subTest(argv=argv):
+                    created = pairs(self.create_argv(argv))
+                    for pair in present:
+                        self.assertIn(pair, created)
+                    for pair in absent:
+                        self.assertNotIn(pair, created)
 
 
-class TestCpusFlag(CliCase):
-    """--cpus sets the guest's virtual CPU count. The count must land in the msb create
-    argv as -c COUNT — nothing ever recreates a sandbox from session metadata, so that
-    argv is the flag's whole effect — and a count msb would not parse must die at the
-    command line, before any sandbox work starts."""
+class TestGuestBrief(CliCase):
+    """session_context: the /workspace sentence follows the session's mode (branch,
+    checkout, or the /workspace mount's mode), every other mount is listed with its
+    mode, and the egress half explains the allowlist, the 500, and the report channel."""
 
-    # The capture helper is TestMemoryFlag's, unchanged: the two flags share one
-    # plumbing path, and this class pins the -c half of it.
-    create_argv = TestMemoryFlag.create_argv
+    INJECTED = "api.anthropic.com/v1/** POST inject_auth=anthropic\n"
 
-    def test_cpus_lands_in_msb_create_for_run_and_up(self):
-        for argv in (["run", "--cpus", "2", "--", "true"],
-                     ["up", "--cpus", "2"]):
-            created = self.create_argv(argv)
-            self.assertIn(("-c", "2"), list(zip(created, created[1:])), argv)
-
-    def test_no_flag_defaults_to_half_the_hosts_cpus(self):
-        # The CLI's own formula, recomputed here so the pin holds on any host.
-        expected = str(max(1, (os.cpu_count() or 2) // 2))
-        for argv in (["run", "--", "true"], ["up"]):
-            created = self.create_argv(argv)
-            self.assertIn(("-c", expected), list(zip(created, created[1:])), argv)
-
-    def test_an_explicit_cpus_count_overrides_the_default(self):
-        default = str(max(1, (os.cpu_count() or 2) // 2))
-        explicit = str(int(default) + 1)            # any count the default is not
-        for argv in (["run", "--cpus", explicit, "--", "true"],
-                     ["up", "--cpus", explicit]):
-            created = self.create_argv(argv)
-            pairs = list(zip(created, created[1:]))
-            self.assertIn(("-c", explicit), pairs, argv)
-            self.assertNotIn(("-c", default), pairs, argv)
-
-    def test_both_flags_land_together(self):
-        for argv in (["run", "--memory", "512M", "--cpus", "2", "--", "true"],
-                     ["up", "--memory", "512M", "--cpus", "2"]):
-            created = self.create_argv(argv)
-            pairs = list(zip(created, created[1:]))
-            self.assertIn(("-m", "512M"), pairs, argv)
-            self.assertIn(("-c", "2"), pairs, argv)
-
-    def test_the_builder_itself_defaults_to_no_dash_c(self):
-        with mock.patch.object(vm, "_msb", lambda: "msb"):
-            created = vm.msb_create_argv("sg-x", "img", 8090, cpus="4")
-            self.assertIn(("-c", "4"), list(zip(created, created[1:])))
-            self.assertNotIn("-c", vm.msb_create_argv("sg-x", "img", 8090))
-
-    def test_a_positive_integer_survives_parsing(self):
-        for count in ("1", "2", "8", "16"):
-            self.assertEqual(pkg.main._cpus_arg(count), count)
-
-    def test_a_malformed_count_dies_at_the_command_line(self):
-        # Exit code 2 is argparse's, raised while parsing — structurally before any
-        # proxy, image, or msb work, which is why nothing here needs a mock.
-        for bad in ("0", "-1", "abc", "1.5", "", "01", "+2", "2G"):
-            self.refuses_argv("invalid cpu count", "--cpus",
-                              ["run", f"--cpus={bad}", "--", "true"])
-            self.refuses_argv("invalid cpu count", "--cpus",
-                              ["up", f"--cpus={bad}"])
-
-
-class TestGuestBriefMounts(CliCase):
-    """session_context keys the /workspace sentence on the mount at /workspace and lists
-    every other mount with its mode."""
-
-    def ctx(self, mounts, branch=None, checkout=None):
-        return br.session_context([], prof.load_ruleset(""), mounts=mounts,
-                                  persistent=False, branch=branch, checkout=checkout)
-
-    def test_workspace_rw_text(self):
-        ctx = self.ctx([("/h/p", "/workspace", "rw")])
-        self.assertIn("What you leave in `/workspace` is the deliverable", ctx)
-
-    def test_workspace_ro_text(self):
-        ctx = self.ctx([("/h/p", "/workspace", "ro")])
-        self.assertIn("`/workspace` is host code, read-only", ctx)
-        self.assertIn("Put your results in printed output", ctx)
-
-    def test_no_mounts_text(self):
-        self.assertIn("Nothing you write survives this machine", self.ctx([]))
-
-    def test_other_mounts_listed_with_modes(self):
-        ctx = self.ctx([("/h/a", "/data", "ro"), ("/h/b", "/out", "rw")])
-        self.assertIn("No host directory is mounted there", ctx)
-        self.assertIn("`/data`: read-only", ctx)
-        self.assertIn("`/out`: read-write", ctx)
-
-    def test_branch_text_wins_and_other_mounts_still_listed(self):
-        ctx = self.ctx([("/h/a", "/data", "ro")], branch="agent/x")
-        self.assertIn("Commit to branch `agent/x` as you go", ctx)
-        self.assertIn("Commits are the deliverable", ctx)
-        self.assertIn("`/data`: read-only", ctx)
-
-    def test_checkout_text(self):
-        ctx = self.ctx([], checkout="v1.2")
-        self.assertIn("throwaway checkout of the project at `v1.2`", ctx)
-        self.assertIn("Put your results in printed output", ctx)
-        self.assertIn("No remote accepts a push", ctx)
-        self.assertIn("`git fetch origin` work", ctx)
-
-    def test_branch_text_wins_over_the_checkout_base(self):
+    CASES = [
+        # (label, session_context arguments, text it carries, text it never carries)
+        ("workspace rw", {"mounts": [("/h/p", "/workspace", "rw")]},
+         ["What you leave in `/workspace` is the deliverable"], []),
+        ("workspace ro", {"mounts": [("/h/p", "/workspace", "ro")]},
+         ["`/workspace` is host code, read-only", "Put your results in printed output"], []),
+        ("no mounts", {}, ["Nothing you write survives this machine"], []),
+        ("other mounts, with modes", {"mounts": [("/h/a", "/data", "ro"),
+                                                 ("/h/b", "/out", "rw")]},
+         ["No host directory is mounted there", "`/data`: read-only", "`/out`: read-write"],
+         []),
+        ("branch, other mounts listed", {"mounts": [("/h/a", "/data", "ro")],
+                                         "branch": "agent/x"},
+         ["Commit to branch `agent/x` as you go", "Commits are the deliverable",
+          "`/data`: read-only"], []),
+        ("checkout", {"checkout": "v1.2"},
+         ["throwaway checkout of the project at `v1.2`", "Put your results in printed output",
+          "No remote accepts a push", "`git fetch origin` work"], []),
         # --branch --checkout REF: REF is the base, the session is still a branch one.
-        ctx = self.ctx([], branch="agent/x", checkout="v1.2")
-        self.assertIn("Commit to branch `agent/x` as you go", ctx)
-        self.assertNotIn("throwaway checkout", ctx)
+        ("branch on a checkout base", {"branch": "agent/x", "checkout": "v1.2"},
+         ["Commit to branch `agent/x` as you go"], ["throwaway checkout"]),
+        ("an injected rule", {"rules": INJECTED},
+         ["- `api.anthropic.com/v1/**`: POST, injects `anthropic`", "Only these",
+          "`*` matches one segment", "an empty path included",              # glob legend
+          "Report it, don't retry", "the proxy failed internally",           # the 500
+          "Your printed output is the only channel to whoever set the task"],
+         ["The allowlist is empty"]),
+        ("a plain rule", {"rules": "api.anthropic.com/v1/** POST\n"},
+         ["Only these", "`api.anthropic.com/v1/**`"], ["injects"]),
+        # No rules, no patterns: a legend under an empty list would explain nothing.
+        ("an empty allowlist", {"rules": ""},
+         ["The allowlist is empty"], ["Only these", "DNS label"]),
+    ]
 
-
-class TestGuestBriefEgress(CliCase):
-    """The egress half of the guest brief: the injected-rule marker, the glob legend,
-    the 500 action, and the report channel."""
-
-    def ctx(self, rules="api.anthropic.com/v1/** POST inject_auth=anthropic\n"):
-        return br.session_context([], prof.load_ruleset(rules), persistent=False)
-
-    def test_injected_rule_carries_the_marker(self):
-        self.assertIn("- `api.anthropic.com/v1/**`: POST, injects `anthropic`",
-                      self.ctx())
-
-    def test_plain_rule_carries_no_marker(self):
-        self.assertNotIn("injects", self.ctx("api.anthropic.com/v1/** POST\n"))
-
-    def test_the_silkgate_500_has_an_action(self):
-        ctx = self.ctx()
-        self.assertIn("Report it, don't retry", ctx)
-        self.assertIn("the proxy failed internally", ctx)
-
-    def test_glob_legend_sits_under_the_reachable_list(self):
-        ctx = self.ctx()
-        self.assertIn("`*` matches one segment", ctx)
-        self.assertIn("an empty path included", ctx)
-
-    def test_empty_allowlist_has_no_glob_legend(self):
-        # No rules, no patterns — a legend under an empty list would explain nothing.
-        self.assertNotIn("DNS label", self.ctx(""))
-
-    def test_the_report_channel_is_defined(self):
-        self.assertIn("Your printed output is the only channel to whoever set the task",
-                      self.ctx())
+    def test_brief(self):
+        for label, kwargs, present, absent in self.CASES:
+            kwargs = dict(kwargs)
+            with self.subTest(label):
+                ctx = br.session_context([], prof.load_ruleset(kwargs.pop("rules", "")),
+                                         persistent=False, **kwargs)
+                for text in present:
+                    self.assertIn(text, ctx)
+                for text in absent:
+                    self.assertNotIn(text, ctx)
 
 
 if __name__ == "__main__":
