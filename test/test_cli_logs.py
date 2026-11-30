@@ -9,9 +9,9 @@ through clipkg, as a copy private to this module.
     python3 test/test_cli_logs.py -v
 
 What is covered:
-  * _prune_logs: removal needs BOTH beyond-count AND beyond-age; the log a live proxy
-    is writing survives a prune that removes its neighbours; retention can be turned
-    off; only silkgate's own log patterns are touched
+  * _prune_logs: removal needs BOTH beyond-count AND beyond-age, and is announced; the
+    files a live proxy is writing survive a prune that removes their neighbours;
+    retention can be turned off; only silkgate's own log patterns are touched
   * every log-creating path (start_proxy, start_shared_proxy, cmd_proxy) applies it
   * cmd_proxy's mitmdump argv: one listener per PROXY_BINDS address (loopback both
     families by default, never a wildcard --listen-port) and rawtcp off
@@ -146,6 +146,7 @@ class SilkgateTest(unittest.TestCase):
         clipkg.use_home(self, pkg, self.root)
         PATHS.LOG_DIR.mkdir(parents=True)
         PATHS.SESSIONS_DIR.mkdir(parents=True)
+        self.enterContext(mock.patch.dict(os.environ))
         os.environ.pop("SILKGATE_LOG_RETAIN_DAYS", None)
 
     # -- helpers ---------------------------------------------------------------
@@ -157,6 +158,12 @@ class SilkgateTest(unittest.TestCase):
             past = time.time() - age_days * 86400
             os.utime(p, (past, past))
         return p
+
+    def empty_log_dir(self):
+        """A fresh LOG_DIR and no proxy.json, for a table row that needs its own."""
+        shutil.rmtree(PATHS.LOG_DIR)
+        PATHS.LOG_DIR.mkdir()
+        PATHS.PROXY_JSON.unlink(missing_ok=True)
 
     def proxy_meta(self, pid=None, log=None, events=None, base=8090):
         meta = {"pid": pid or os.getpid(), "base_port": base,
@@ -188,188 +195,171 @@ class SilkgateTest(unittest.TestCase):
 
     @staticmethod
     def fake_proc():
+        """A mitmdump that stays up (poll) and, waited on, exits 0."""
         proc = mock.MagicMock()
         proc.poll.return_value = None
+        proc.wait.return_value = 0
         proc.pid = 4242
         return proc
 
 
 # -- retention (_prune_logs) ---------------------------------------------------
 
+# (label, files, age of file i in days, SILKGATE_LOG_RETAIN_DAYS, how many survive).
+# File i=0 is the newest.
+RETENTION_CASES = (
+    ("beyond count and age: pruned to the count",
+     MITM.LOG_RETAIN_COUNT + 5, lambda i: MITM.LOG_RETAIN_DAYS + 10 + i, None,
+     MITM.LOG_RETAIN_COUNT),
+    ("age alone: the last runs stay reviewable after a gap",
+     5, lambda i: 400 + i, None, 5),
+    ("count alone: a burst of recent starts is history",
+     MITM.LOG_RETAIN_COUNT + 10, lambda i: 0, None, MITM.LOG_RETAIN_COUNT + 10),
+    ("retention off: 0 keeps everything",
+     MITM.LOG_RETAIN_COUNT + 10, lambda i: 400 + i, "0", MITM.LOG_RETAIN_COUNT + 10),
+)
+
+# Each kind has its own newest-count bucket.
+LOG_KINDS = ("proxy-{:02d}.log", "proxy-{:02d}.rules", "standalone-{:02d}.rules",
+             "events-{:02d}.jsonl")
+
+# (proxy.json key, the live file it names, the file's kind).
+LIVE_FILES = (("log", "proxy-live.log", "proxy-{:02d}.log"),
+              ("events", "events-live.jsonl", "events-{:02d}.jsonl"),
+              ("capture", "capture-live.jsonl", "capture-{:02d}.jsonl"))
+
+
 class PruneLogsTest(SilkgateTest):
 
-    def test_removal_needs_both_beyond_count_and_beyond_age(self):
-        n = MITM.LOG_RETAIN_COUNT + 5
-        for i in range(n):                       # i=0 newest; all older than the age
-            self.log_file(f"proxy-{i:02d}.log", age_days=MITM.LOG_RETAIN_DAYS + 10 + i)
+    def prune(self):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             MITM._prune_logs()
-        kept = self.log_names()
-        self.assertEqual(len(kept), MITM.LOG_RETAIN_COUNT)
-        for i in range(MITM.LOG_RETAIN_COUNT):
-            self.assertIn(f"proxy-{i:02d}.log", kept)
-        self.assertIn("pruned 5", err.getvalue(), "removals must be announced, not silent")
-        self.assertIn("SILKGATE_LOG_RETAIN_DAYS=0", err.getvalue(),
-                      "the announcement must say how to keep everything")
+        return err.getvalue()
 
-    def test_age_alone_never_prunes(self):
-        """Ancient but within the newest-N: the last runs stay reviewable after a gap."""
-        for i in range(5):
-            self.log_file(f"proxy-{i}.log", age_days=400 + i)
-        MITM._prune_logs()
-        self.assertEqual(len(self.log_names()), 5)
+    def test_removal_needs_both_beyond_count_and_beyond_age(self):
+        for label, n, age, knob, survivors in RETENTION_CASES:
+            with self.subTest(label):
+                self.empty_log_dir()
+                if knob is None:
+                    os.environ.pop("SILKGATE_LOG_RETAIN_DAYS", None)
+                else:
+                    os.environ["SILKGATE_LOG_RETAIN_DAYS"] = knob
+                for i in range(n):
+                    self.log_file(f"proxy-{i:02d}.log", age_days=age(i))
+                err = self.prune()
+                self.assertEqual(self.log_names(),
+                                 [f"proxy-{i:02d}.log" for i in range(survivors)],
+                                 "the newest files are the ones kept")
+                if survivors == n:
+                    self.assertEqual(err, "")
+                else:
+                    self.assertIn(f"pruned {n - survivors}", err,
+                                  "removals must be announced, not silent")
+                    self.assertIn("SILKGATE_LOG_RETAIN_DAYS=0", err,
+                                  "the announcement must say how to keep everything")
 
-    def test_count_alone_never_prunes(self):
-        """A burst of recent starts is history the age guard protects."""
-        for i in range(MITM.LOG_RETAIN_COUNT + 10):
-            self.log_file(f"proxy-{i:02d}.log")
-        MITM._prune_logs()
-        self.assertEqual(len(self.log_names()), MITM.LOG_RETAIN_COUNT + 10)
-
-    def test_live_log_survives_a_full_prune(self):
-        """The oldest file of all is the one the live proxy is writing (proxy.json names
-        it): everything beyond count+age goes except that one."""
-        live = self.log_file("proxy-00-live.log", age_days=90)
-        self.proxy_meta(log=live)
-        for i in range(1, MITM.LOG_RETAIN_COUNT + 6):
-            self.log_file(f"proxy-{i:02d}.log", age_days=40 + i)
-        MITM._prune_logs()
-        self.assertTrue(live.exists(), "pruned the log a live proxy is writing")
-        self.assertEqual(len(self.log_names()), MITM.LOG_RETAIN_COUNT + 1,
-                         "the live log must not displace or spare other candidates")
-
-    def test_retention_zero_keeps_everything(self):
-        for i in range(MITM.LOG_RETAIN_COUNT + 10):
-            self.log_file(f"proxy-{i:02d}.log", age_days=400 + i)
-        os.environ["SILKGATE_LOG_RETAIN_DAYS"] = "0"
-        MITM._prune_logs()
-        self.assertEqual(len(self.log_names()), MITM.LOG_RETAIN_COUNT + 10)
-
-    def test_every_kind_pruned_and_foreign_files_untouched(self):
+    def test_every_kind_is_pruned_on_its_own_and_foreign_files_untouched(self):
         n = MITM.LOG_RETAIN_COUNT + 2
         for i in range(n):
-            age = MITM.LOG_RETAIN_DAYS + 10 + i
-            self.log_file(f"proxy-{i:02d}.log", age_days=age)
-            self.log_file(f"proxy-{i:02d}.rules", age_days=age)
-            self.log_file(f"standalone-{i:02d}.rules", age_days=age)
+            for kind in LOG_KINDS:
+                self.log_file(kind.format(i), age_days=MITM.LOG_RETAIN_DAYS + 10 + i)
         self.log_file("NOTES.log", age_days=999)         # a user's file, not our pattern
-        MITM._prune_logs()
-        names = self.log_names()
+        self.prune()
+        names = set(self.log_names())
         self.assertIn("NOTES.log", names)
-        for kind in ("proxy-{:02d}.log", "proxy-{:02d}.rules", "standalone-{:02d}.rules"):
-            self.assertIn(kind.format(0), names)
-            self.assertNotIn(kind.format(n - 1), names)
+        for kind in LOG_KINDS:
+            with self.subTest(kind):
+                kept = sorted(names & {kind.format(i) for i in range(n)})
+                self.assertEqual(kept, [kind.format(i) for i in range(MITM.LOG_RETAIN_COUNT)],
+                                 "each kind keeps its own newest LOG_RETAIN_COUNT")
 
-    def test_events_jsonl_pruned_as_own_kind(self):
-        """events-*.jsonl has its own newest-20 bucket, independent of proxy-*.log."""
-        n = MITM.LOG_RETAIN_COUNT + 2
-        for i in range(n):
-            age = MITM.LOG_RETAIN_DAYS + 10 + i
-            self.log_file(f"events-{i:02d}.jsonl", age_days=age)
-            self.log_file(f"proxy-{i:02d}.log", age_days=age)
-        MITM._prune_logs()
-        names = self.log_names()
-        # The newest LOG_RETAIN_COUNT of each kind survive.
-        self.assertIn("events-00.jsonl", names)
-        self.assertNotIn(f"events-{n - 1:02d}.jsonl", names)
-        self.assertIn("proxy-00.log", names)
-        self.assertNotIn(f"proxy-{n - 1:02d}.log", names)
-
-    def test_live_events_file_survives_a_full_prune(self):
-        """The events file the live proxy is writing is protected the same as its log."""
-        live_log = self.log_file("proxy-00-live.log", age_days=90)
-        live_events = self.log_file("events-00-live.jsonl", age_days=90)
-        self.proxy_meta(log=live_log, events=live_events)
-        for i in range(1, MITM.LOG_RETAIN_COUNT + 6):
-            age = 40 + i
-            self.log_file(f"proxy-{i:02d}.log", age_days=age)
-            self.log_file(f"events-{i:02d}.jsonl", age_days=age)
-        MITM._prune_logs()
-        self.assertTrue(live_events.exists(), "pruned the events file a live proxy is writing")
-        self.assertTrue(live_log.exists(), "pruned the log a live proxy is writing")
+    def test_files_the_live_proxy_writes_survive_a_full_prune(self):
+        """The live file is the oldest of its kind, and proxy.json names it: everything
+        beyond count+age goes except that one."""
+        for key, live_name, kind in LIVE_FILES:
+            with self.subTest(key):
+                self.empty_log_dir()
+                live = self.log_file(live_name, age_days=90)
+                SESSIONS._write_json(PATHS.PROXY_JSON, {"pid": os.getpid(), key: str(live)})
+                for i in range(MITM.LOG_RETAIN_COUNT + 5):
+                    self.log_file(kind.format(i), age_days=40 + i)
+                self.prune()
+                self.assertTrue(live.exists(), f"pruned the {key} file a live proxy writes")
+                self.assertEqual(len(self.log_names()), MITM.LOG_RETAIN_COUNT + 1,
+                                 "the live file must not displace or spare other candidates")
 
 
 # -- retention applied where logs are created -----------------------------------
 
 class CreationSitePruneTest(SilkgateTest):
 
-    def _overfull(self):
-        """More beyond-count-and-age logs than retention keeps; returns the doomed one."""
-        n = MITM.LOG_RETAIN_COUNT + 3
-        for i in range(n):
-            self.log_file(f"proxy-{i:02d}.log", age_days=MITM.LOG_RETAIN_DAYS + 10 + i)
-        return PATHS.LOG_DIR / f"proxy-{n - 1:02d}.log"
+    SITES = (("start_proxy", lambda: MITM.start_proxy(RULE + "\n", 18090)),
+             ("start_shared_proxy", lambda: MITM.start_shared_proxy(18090)),
+             ("cmd_proxy", lambda: MOD.cmd_proxy(
+                 types.SimpleNamespace(with_=None, rule=[RULE], port=18090))))
 
-    def test_start_proxy_applies_retention(self):
-        doomed = self._overfull()
-        with mock.patch.object(CONSOLE, "which", return_value="mitmdump"), \
-             mock.patch.object(MOD.subprocess, "Popen", return_value=self.fake_proc()), \
-             mock.patch.object(MITM.socket, "create_connection", mock.MagicMock()):
-            proc, log_path = MITM.start_proxy(RULE + "\n", 18090)
-        self.assertFalse(doomed.exists(), "start_proxy did not prune old logs")
-        self.assertTrue(log_path.exists() and log_path.name.startswith("proxy-"))
-
-    def test_start_shared_proxy_applies_retention_and_spares_live_log(self):
-        live = self.log_file("proxy-00-live.log", age_days=90)
-        self.proxy_meta(log=live)
-        doomed = self._overfull()
-        with mock.patch.object(CONSOLE, "which", return_value="mitmdump"), \
-             mock.patch.object(MOD.subprocess, "Popen", return_value=self.fake_proc()), \
-             mock.patch.object(MITM.socket, "create_connection", mock.MagicMock()):
-            meta = MITM.start_shared_proxy(18090)
-        self.assertFalse(doomed.exists(), "start_shared_proxy did not prune old logs")
-        self.assertTrue(live.exists(), "pruned the previous proxy's still-live log")
-        self.assertTrue(Path(meta["log"]).exists())
-
-    def test_cmd_proxy_applies_retention(self):
-        doomed = self._overfull()
-        proc = self.fake_proc()
-        proc.wait.return_value = 0
-        proc.poll.return_value = 0
-        with mock.patch.object(CONSOLE, "which", return_value="mitmdump"), \
-             mock.patch.object(MOD.subprocess, "Popen", return_value=proc):
-            with self.assertRaises(SystemExit):
-                MOD.cmd_proxy(types.SimpleNamespace(with_=None, rule=[RULE], port=18090))
-        self.assertFalse(doomed.exists(), "cmd_proxy did not prune old logs")
+    def test_every_log_creating_path_prunes_and_spares_the_live_log(self):
+        self.enterContext(mock.patch.object(CONSOLE, "which", return_value="mitmdump"))
+        self.enterContext(mock.patch.object(MOD.subprocess, "Popen",
+                                            return_value=self.fake_proc()))
+        self.enterContext(mock.patch.object(MITM.socket, "create_connection"))
+        for label, start in self.SITES:
+            with self.subTest(label):
+                self.empty_log_dir()
+                live = self.log_file("proxy-live.log", age_days=90)
+                self.proxy_meta(log=live)
+                n = MITM.LOG_RETAIN_COUNT + 3
+                for i in range(n):
+                    self.log_file(f"proxy-{i:02d}.log",
+                                  age_days=MITM.LOG_RETAIN_DAYS + 10 + i)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        start()
+                    except SystemExit as e:              # cmd_proxy exits with mitmdump
+                        self.assertEqual(e.code, 0)
+                self.assertFalse((PATHS.LOG_DIR / f"proxy-{n - 1:02d}.log").exists(),
+                                 f"{label} did not prune old logs")
+                self.assertTrue(live.exists(), "pruned the previous proxy's still-live log")
 
 
 # -- cmd_proxy: bind and rawtcp --------------------------------------------------
 
 class CmdProxyTest(SilkgateTest):
 
+    # (PROXY_BINDS, or None for the import-time default; port; the --mode values).
+    BIND_CASES = (
+        (None, 18090, ["regular@127.0.0.1:18090", "regular@::1:18090"]),
+        (("10.0.0.2",), 19000, ["regular@10.0.0.2:19000"]),
+    )
+
     def run_cmd_proxy(self, port=18090):
-        proc = self.fake_proc()
-        proc.wait.return_value = 0
-        proc.poll.return_value = 0
         with mock.patch.object(CONSOLE, "which", return_value="mitmdump"), \
-             mock.patch.object(MOD.subprocess, "Popen", return_value=proc) as popen:
+             mock.patch.object(MOD.subprocess, "Popen",
+                               return_value=self.fake_proc()) as popen:
             with self.assertRaises(SystemExit) as ctx:
                 MOD.cmd_proxy(types.SimpleNamespace(with_=None, rule=[RULE], port=port))
         self.assertEqual(ctx.exception.code, 0)
         return popen.call_args[0][0], popen.call_args[1]["env"]
 
-    def test_binds_each_loopback_family_and_disables_rawtcp(self):
-        """`silkgate proxy` binds each loopback family, never every interface, and runs
-        with the raw-TCP fallback off."""
-        argv, env = self.run_cmd_proxy()
-        pairs = list(zip(argv, argv[1:]))
-        self.assertIn(("--set", "rawtcp=false"), pairs,
-                      "raw-TCP fallback left on: an unparsable CONNECT becomes a tunnel")
-        modes = [m for f, m in pairs if f == "--mode"]
-        self.assertEqual(modes, ["regular@127.0.0.1:18090", "regular@::1:18090"],
-                         "both loopback families, and nothing wider, by default")
-        self.assertNotIn("--listen-port", argv,
-                         "--listen-port binds every interface: allowlist + credential "
-                         "injection offered to the whole LAN")
-
-    def test_bind_override_reaches_the_argv(self):
-        """A guest on another machine opts in through SILKGATE_PROXY_BIND (read into
-        PROXY_BINDS at import), naming the one interface it can route to."""
-        with mock.patch.object(MITM, "PROXY_BINDS", ("10.0.0.2",)):
-            argv, _ = self.run_cmd_proxy(port=19000)
-        modes = [m for f, m in zip(argv, argv[1:]) if f == "--mode"]
-        self.assertEqual(modes, ["regular@10.0.0.2:19000"])
+    def test_one_listener_per_bind_and_rawtcp_off(self):
+        """`silkgate proxy` binds each PROXY_BINDS address, never every interface, and
+        runs with the raw-TCP fallback off. The default is each loopback family; a guest
+        on another machine opts in through SILKGATE_PROXY_BIND, read at import."""
+        for binds, port, want in self.BIND_CASES:
+            with self.subTest(binds=binds):
+                with contextlib.ExitStack() as stack:
+                    if binds is not None:
+                        stack.enter_context(mock.patch.object(MITM, "PROXY_BINDS", binds))
+                    argv, _ = self.run_cmd_proxy(port)
+                pairs = list(zip(argv, argv[1:]))
+                self.assertEqual([m for f, m in pairs if f == "--mode"], want)
+                self.assertIn(("--set", "rawtcp=false"), pairs,
+                              "raw-TCP fallback left on: an unparsable CONNECT becomes "
+                              "a tunnel")
+                self.assertNotIn("--listen-port", argv,
+                                 "--listen-port binds every interface: allowlist + "
+                                 "credential injection offered to the whole LAN")
 
     def test_rules_snapshot_and_single_ruleset_env(self):
         argv, env = self.run_cmd_proxy()
@@ -393,17 +383,8 @@ class EnsureCaTest(SilkgateTest):
         exe.write_text(f"#!{sys.executable}\n{FAKE_MITMDUMP_CA_SRC}")
         exe.chmod(0o755)
         self.argv_rec = self.root / "mitm-argv.json"
-        self._env = {k: os.environ.get(k) for k in ("PATH", "FAKE_MITM_ARGV")}
-        self.addCleanup(self._restore_env)
         os.environ["PATH"] = f"{fakebin}:{os.environ['PATH']}"
         os.environ["FAKE_MITM_ARGV"] = str(self.argv_rec)
-
-    def _restore_env(self):
-        for k, v in self._env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
 
     def test_first_run_generates_one_shot_with_no_server(self):
         """CA generation on first run starts no listening mitmdump: a rule-less server on
@@ -429,26 +410,31 @@ class EnsureCaTest(SilkgateTest):
 
 # -- audit records: parsing and filtering ----------------------------------------
 
+_FOO = '[12:00:00.123] {"decision": "allow", "host": "h", "session": "foo"}'
+
+
 class AuditMatchTest(SilkgateTest):
 
-    def test_matches_prefixed_record_for_the_session_only(self):
-        line = '[12:00:00.123] {"decision": "allow", "host": "h", "session": "foo"}'
-        self.assertTrue(LOGS._audit_match(line, "foo"))
-        self.assertFalse(LOGS._audit_match(line, "bar"))
+    # (label, log line, the session asked for, whether the line is its record).
+    CASES = (
+        ("this session's record", _FOO, "foo", True),
+        ("another session's record", _FOO, "bar", False),
+        # The record keeps growing: the reader filters on "session" alone.
+        ("a record with fields this reader does not know",
+         "[12:00:00.123] " + json.dumps(
+             {"date": "2026-08-04", "status": 200, "bytes_in": 512, "bytes_out": 2048,
+              "decision": "allow", "host": "h", "path": "/", "session": "foo"}),
+         "foo", True),
+        ("mitmdump chatter", "[12:00:00.123] client connect", "foo", False),
+        ("no braces at all", "no braces at all", "foo", False),
+        ("cut-off JSON", '[12:00:00.123] {"session": "foo"', "foo", False),
+        ("an empty line", "", "foo", False),
+    )
 
-    def test_matches_records_carrying_new_fields(self):
-        """The audit record is growing (a date, a response status, byte counts): the
-        reader filters on "session" alone, so unknown fields must never break it."""
-        rec = {"date": "2026-08-04", "status": 200, "bytes_in": 512, "bytes_out": 2048,
-               "decision": "allow", "host": "h", "path": "/", "session": "foo"}
-        self.assertTrue(LOGS._audit_match("[12:00:00.123] " + json.dumps(rec), "foo"))
-
-    def test_rejects_chatter_and_broken_records(self):
-        for line in ("[12:00:00.123] client connect",
-                     "no braces at all",
-                     '[12:00:00.123] {"session": "foo"',       # cut-off JSON
-                     ""):
-            self.assertFalse(LOGS._audit_match(line, "foo"), repr(line))
+    def test_audit_match(self):
+        for label, line, session, want in self.CASES:
+            with self.subTest(label):
+                self.assertIs(LOGS._audit_match(line, session), want)
 
 
 class ReadFromTest(SilkgateTest):

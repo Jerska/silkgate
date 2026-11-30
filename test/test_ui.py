@@ -17,19 +17,20 @@ What is covered:
     events path, a stale start cursor, and no proxy at all
   * _events_history/_event_passes: merge order across retained files, every filter
     (since/until/session/decision/method/host), session=null, the limit, garbage lines
-  * HTTP: /api/sessions with and without a live proxy (plus state/last_rc and the
-    archived list), /api/events filters + cursor + naive-timestamp 400, static routes
-    with nosniff/CSP on every response, 404 on a traversal path, 405 on non-GET
-  * SSE: retry preamble, record frames carrying resumable cursor ids, heartbeats while
-    no proxy runs, and Last-Event-ID resume yielding only the suffix — for the audit
-    stream and (parameterized) the capture stream
-  * the session views' static routes and their traversal 404s, the CSRF/rebinding matrix,
-    /api/session/<ident> (live + archived + bad idents + the briefs map with its
-    per-exec/default/workspace source labeling),
+  * the guards: the loopback-only bind; the CSRF/rebinding matrix (Host and Origin) on
+    every route; POST-only control; static routes from a fixed map, so traversal and
+    test files 404; nosniff/CSP on every response; 400 on every malformed query
+  * HTTP: /api/sessions (proxy liveness by socket identity, state/last_rc, the archived
+    list), /api/events and /api/capture history with the live cursor, the events filters
+  * SSE, for the audit and the capture stream: retry preamble, record frames carrying
+    resumable cursor ids, heartbeats while no proxy runs, Last-Event-ID resume yielding
+    only the suffix, a reset on proxy restart
+  * /api/session/<ident> (live + archived, unknown idents 404 on every endpoint, the
+    briefs map with its per-exec/default/workspace source labeling, no symlink follow),
     /output (TTL cache, caps), /api/metrics (TTL, empty registry, cached failures),
-    /diff (guest/host modes, 409s, 429, truncation) with stubbed seams, /api/capture
-    history, /api/search (substring, caps, min length), and the control plane
-    (freeze/resume swap round-trip, kill argv, down through the stubbed teardown)
+    /diff (guest/host modes, 409s, 429, truncation, the no-pager seam), /api/search
+    (substring, session, caps), and the control plane (freeze/resume round-trip, kill
+    argv, down through the stubbed teardown, archived sessions refused)
   * the shipped ui/ sources (NOT the fixtures): no markup sinks, and every reference
     in a served file resolves to a _UI_ROUTES key
   * cmd_ui: dies understandably without ui/ assets and on a taken port
@@ -42,6 +43,7 @@ import json
 import os
 import posixpath
 import re
+import shutil
 import socket
 import sys
 import tempfile
@@ -49,6 +51,7 @@ import threading
 import time
 import types
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -66,6 +69,9 @@ MITM = pkg.mitm
 SESSIONS = pkg.sessions
 VM = pkg.vm
 
+_BASE = "0" * 40
+_BRANCH_META = dict(branch="agent/x", base=_BASE, git_dir="/g/.git", workspace="/w")
+
 
 def event(**kw):
     """One audit record with the addon's shape; keywords override any field."""
@@ -75,6 +81,20 @@ def event(**kw):
            "listen_port": 8090}
     rec.update(kw)
     return rec
+
+
+def capture_event(**kw):
+    """One capture record with the addon's shape; keywords override any field."""
+    rec = {"ts": "2026-08-04T12:00:00+00:00", "kind": "turn_start", "id": "f1",
+           "session": "demo", "exec": "cafe1234", "model": "claude-fable-5"}
+    rec.update(kw)
+    return rec
+
+
+# The two trails share a layout. (proxy.json key and file prefix, the other trail's,
+# the history endpoint, the stream endpoint, one record).
+TRAILS = (("events", "capture", "/api/events", "/api/stream", event),
+          ("capture", "events", "/api/capture", "/api/capture/stream", capture_event))
 
 
 class _ControlSock(threading.Thread):
@@ -153,6 +173,12 @@ class UiTest(unittest.TestCase):
         p.write_text("".join(json.dumps(r) + "\n" for r in recs))
         return p
 
+    def empty_log_dir(self):
+        """A fresh LOG_DIR and no proxy.json, for a table row that needs its own."""
+        shutil.rmtree(PATHS.LOG_DIR)
+        PATHS.LOG_DIR.mkdir()
+        PATHS.PROXY_JSON.unlink(missing_ok=True)
+
     def proxy_meta(self, events=None, **extra):
         meta = {"pid": os.getpid(), "base_port": 8090,
                 "ports": list(range(8090, 8090 + MITM.POOL_SIZE)),
@@ -191,9 +217,10 @@ class EventsTailerTest(UiTest):
 
     def test_no_proxy_yields_nothing_and_keeps_waiting(self):
         t = UI._EventsTailer()
-        self.assertEqual(t.poll(None), [])
-        self.assertEqual(t.poll({}), [])
-        self.assertEqual(t.poll({"log": "x"}), [])   # a meta without an events file
+        for label, meta in (("no proxy.json", None), ("an empty record", {}),
+                            ("a record without an events file", {"log": "x"})):
+            with self.subTest(label):
+                self.assertEqual(t.poll(meta), [])
 
     def test_starts_at_eof_and_streams_appends_with_cursors(self):
         first = event(id="old")
@@ -284,7 +311,30 @@ class EventsTailerTest(UiTest):
 
 # -- history ------------------------------------------------------------------------
 
+def _at(hhmm):
+    return datetime.fromisoformat(f"2026-08-04T{hhmm}:00+00:00")
+
+
 class EventsHistoryTest(UiTest):
+
+    # Three records, then (label, filters, the ids that pass).
+    RECORDS = (event(id="a", session="demo", decision="allow", method="GET",
+                     host="api.anthropic.com", ts="2026-08-04T12:00:00+00:00"),
+               event(id="b", session="other", decision="deny", method="POST",
+                     host="pypi.org", ts="2026-08-04T13:00:00+00:00"),
+               event(id="c", session=None, decision="deny", method="GET",
+                     host="evil.example", ts="2026-08-04T14:00:00+00:00"))
+    FILTER_CASES = (
+        ("session", {"session": "demo"}, ["a"]),
+        ("session=null selects the unattributed records", {"session": "null"}, ["c"]),
+        ("decision", {"decision": "deny"}, ["b", "c"]),
+        ("method compares case-folded", {"method": "post"}, ["b"]),
+        ("host is a case-folded substring", {"host": "PYPI"}, ["b"]),
+        ("since", {"since": _at("12:30")}, ["b", "c"]),
+        ("until", {"until": _at("13:30")}, ["a", "b"]),
+        ("since and until", {"since": _at("12:30"), "until": _at("13:30")}, ["b"]),
+        ("since and session=null", {"since": _at("12:30"), "session": "null"}, ["c"]),
+    )
 
     def test_merges_files_in_stamp_order_and_skips_garbage(self):
         self.events_file("events-02.jsonl", event(id="c"))
@@ -300,39 +350,18 @@ class EventsHistoryTest(UiTest):
         got = UI._events_history({}, 2)
         self.assertEqual([r["id"] for r in got], ["r4", "r5"])
 
-    def test_every_filter(self):
-        recs = [event(id="a", session="demo", decision="allow", method="GET",
-                      host="api.anthropic.com", ts="2026-08-04T12:00:00+00:00"),
-                event(id="b", session="other", decision="deny", method="POST",
-                      host="pypi.org", ts="2026-08-04T13:00:00+00:00"),
-                event(id="c", session=None, decision="deny", method="GET",
-                      host="evil.example", ts="2026-08-04T14:00:00+00:00")]
-        self.events_file("events-01.jsonl", *recs)
-
-        def ids(filters):
-            return [r["id"] for r in UI._events_history(filters, 100)]
-
-        self.assertEqual(ids({"session": "demo"}), ["a"])
-        self.assertEqual(ids({"session": "null"}), ["c"],
-                         "session=null selects the unattributed records")
-        self.assertEqual(ids({"decision": "deny"}), ["b", "c"])
-        self.assertEqual(ids({"method": "post"}), ["b"], "method compares case-folded")
-        self.assertEqual(ids({"host": "PYPI"}), ["b"], "host is a case-folded substring")
-        from datetime import datetime
-        since = datetime.fromisoformat("2026-08-04T12:30:00+00:00")
-        until = datetime.fromisoformat("2026-08-04T13:30:00+00:00")
-        self.assertEqual(ids({"since": since}), ["b", "c"])
-        self.assertEqual(ids({"until": until}), ["a", "b"])
-        self.assertEqual(ids({"since": since, "until": until}), ["b"])
-        self.assertEqual(ids({"since": since, "session": "null"}), ["c"])
+    def test_filters(self):
+        self.events_file("events-01.jsonl", *self.RECORDS)
+        for label, filters, want in self.FILTER_CASES:
+            with self.subTest(label):
+                got = UI._events_history(filters, 100)
+                self.assertEqual([r["id"] for r in got], want)
 
     def test_time_filter_excludes_records_without_a_usable_ts(self):
-        from datetime import datetime
         self.events_file("events-01.jsonl", event(id="a", ts="not a time"),
                          event(id="b", ts="2026-08-04T12:00:00"),      # naive: unusable
                          event(id="c", ts="2026-08-04T12:00:00+00:00"))
-        since = datetime.fromisoformat("2026-08-04T00:00:00+00:00")
-        got = UI._events_history({"since": since}, 100)
+        got = UI._events_history({"since": _at("00:00")}, 100)
         self.assertEqual([r["id"] for r in got], ["c"],
                          "a record that cannot be placed in time fails a time filter")
 
@@ -361,123 +390,215 @@ class UiServerTest(UiTest):
         resp, body = self.request(path)
         return resp, json.loads(body)
 
-
-class UiHttpTest(UiServerTest):
+    def post_json(self, path, headers=None):
+        resp, body = self.request(path, method="POST", headers=headers)
+        return resp, json.loads(body)
 
     def assertSecured(self, resp):
         self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
         self.assertEqual(resp.headers.get("Content-Security-Policy"),
                          "default-src 'self'")
 
-    def test_static_routes_serve_the_fixture_with_the_right_types(self):
-        for path, name, ctype in (("/", "index.html", "text/html"),
-                                  ("/app.js", "app.js", "text/javascript"),
-                                  ("/store.js", "store.js", "text/javascript"),
-                                  ("/style.css", "style.css", "text/css")):
-            resp, body = self.request(path)
-            self.assertEqual(resp.status, 200, path)
-            self.assertEqual(body.decode(), self.assets[name])
-            self.assertTrue(resp.headers["Content-Type"].startswith(ctype), path)
-            self.assertSecured(resp)
+    def stub_guest_seams(self):
+        """Every seam that reaches msb, a guest or the teardown, stubbed to record its
+        call and fail. Returns the list of calls."""
+        reached = []
 
-    def test_unrouted_and_traversal_paths_404(self):
-        PATHS.PROXY_JSON.write_text("{}")                   # a real target for the traversal
-        for path in ("/nope", "/index.html", "/../proxy.json", "/./app.js",
-                     "/app.js/../../.silkgate/proxy.json"):
-            resp, _ = self.request(path)
-            self.assertEqual(resp.status, 404, path)
-            self.assertSecured(resp)
+        def seam(name, answer):
+            def stub(*a, **kw):
+                reached.append(name)
+                return answer
+            return stub
 
-    def test_non_get_is_405(self):
-        resp, _ = self.request("/", method="POST")
-        self.assertEqual(resp.status, 405)
-        self.assertSecured(resp)
-        resp, _ = self.request("/api/events", method="PUT")
-        self.assertEqual(resp.status, 405)
+        for target, name, answer in (
+                (MOD, "_down_session", False),
+                (UI, "_diff_in_guest", (None, None, "stubbed")),
+                (UI, "_kill_in_guest", ("SILKGATE_ERROR", "stubbed")),
+                (UI, "_run_msb_metrics", None),
+                (VM, "_run_msb_logs", (None, "stubbed"))):
+            self.enterContext(mock.patch.object(target, name, seam(name, answer)))
+        return reached
 
-    def test_sessions_without_a_proxy(self):
-        self.write_session("foo")
-        self.write_session("bar")
-        resp, got = self.get_json("/api/sessions")
-        self.assertEqual(resp.status, 200)
-        self.assertSecured(resp)
-        self.assertEqual([s["name"] for s in got["sessions"]], ["bar", "foo"])
-        self.assertFalse(got["proxy"]["running"])
-        self.assertIsNone(got["proxy"]["pid"])
 
-    def test_sessions_reports_the_live_proxy_by_socket_identity(self):
-        srv = _ControlSock(PATHS.PROXY_SOCK)
-        self.addCleanup(srv.close)
+class UiHttpTest(UiServerTest):
+
+    # (request path, fixture asset served, Content-Type prefix).
+    STATIC_ROUTES = (
+        ("/", "index.html", "text/html"),
+        ("/app.js", "app.js", "text/javascript"),
+        ("/store.js", "store.js", "text/javascript"),
+        ("/style.css", "style.css", "text/css"),
+        ("/router.js", "router.js", "text/javascript"),
+        ("/capture.js", "capture.js", "text/javascript"),
+        ("/pricing.js", "pricing.js", "text/javascript"),
+        ("/render.js", "render.js", "text/javascript"),
+        ("/views/overview.js", "views/overview.js", "text/javascript"),
+        ("/views/session.js", "views/session.js", "text/javascript"),
+        ("/views/calls.js", "views/calls.js", "text/javascript"),
+    )
+
+    # Paths that are not _UI_ROUTES keys, though a file may sit behind them.
+    UNSERVED = (
+        "/nope",
+        "/index.html",                               # "/" alone routes it
+        "/../proxy.json",
+        "/./app.js",
+        "/app.js/../../.silkgate/proxy.json",
+        "/views/../store.js",
+        "/views/../../.silkgate/proxy.json",
+        "/store.test.js",                            # ui/'s node tests are not served
+        "/fixtures.test.js",
+        "/views/",
+        "/views/nope.js",
+    )
+
+    # (method, path, status). Only POST reaches the control plane, and only there.
+    METHOD_CASES = (
+        ("POST", "/", 405),
+        ("POST", "/api/events", 405),
+        ("PUT", "/api/events", 405),
+        ("PUT", "/api/session/s1/freeze", 405),
+        ("PATCH", "/api/session/s1/resume", 405),
+        ("DELETE", "/api/session/s1/down", 405),
+        ("OPTIONS", "/api/session/s1/exec/cafe1234/kill", 405),
+        ("HEAD", "/", 405),
+        ("GET", "/api/session/s1/freeze", 404),
+        ("GET", "/api/session/s1/resume", 404),
+        ("GET", "/api/session/s1/down", 404),
+        ("GET", "/api/session/s1/diff", 404),
+        ("GET", "/api/session/s1/exec/cafe1234/kill", 404),
+    )
+
+    # (path, why it is malformed). Each must answer 400.
+    BAD_QUERIES = (
+        ("/api/events?since=2026-08-04T13:00:00", "a naive since: no UTC offset"),
+        ("/api/events?until=2026-08-04T13:00:00", "a naive until"),
+        ("/api/events?since=yesterday", "not ISO-8601"),
+        ("/api/events?limit=many", "limit not an integer"),
+        ("/api/events?limit=0", "limit below 1"),
+        ("/api/events?limit=-3", "limit negative"),
+        ("/api/capture?limit=many", "capture limit not an integer"),
+        ("/api/capture?limit=0", "capture limit below 1"),
+        ("/api/search?q=", "an empty query"),
+        ("/api/search?q=ab", "a query below the minimum length"),
+        ("/api/search?q=pypi&limit=0", "search limit below 1"),
+        ("/api/session/s3/output?tail=abc", "tail not an integer"),
+        ("/api/session/s3/output?tail=0", "tail below 1"),
+        ("/api/session/s3/output?tail=-1", "tail negative"),
+    )
+
+    def test_binds_loopback_only(self):
+        """No auth, by design: the loopback bind is the boundary."""
+        self.assertEqual(self.server.server_address[0], "127.0.0.1")
+
+    def test_routed_assets_serve_with_their_type_and_security_headers(self):
+        for path, name, ctype in self.STATIC_ROUTES:
+            with self.subTest(path):
+                resp, body = self.request(path)
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(body.decode(), self.assets[name])
+                self.assertTrue(resp.headers["Content-Type"].startswith(ctype))
+                self.assertSecured(resp)
+
+    def test_unrouted_paths_404_even_with_a_file_behind_them(self):
+        PATHS.PROXY_JSON.write_text("{}")             # a real target for the traversal
+        (UI.UI_DIR / "store.test.js").write_text("export {};\n")
+        (UI.UI_DIR / "fixtures.test.js").write_text("export {};\n")
+        for path in self.UNSERVED:
+            with self.subTest(path):
+                resp, _ = self.request(path)
+                self.assertEqual(resp.status, 404)
+                self.assertSecured(resp)
+
+    def test_only_post_reaches_the_control_plane(self):
+        sdir = self.write_session("s1", rules="pypi.org/** GET\n")
+        reached = self.stub_guest_seams()
+        for method, path, status in self.METHOD_CASES:
+            with self.subTest(f"{method} {path}"):
+                resp, _ = self.request(path, method=method)
+                self.assertEqual(resp.status, status)
+                self.assertSecured(resp)
+        self.assertEqual(reached, [], "a refused method reached a guest seam")
+        self.assertEqual((sdir / "rules.txt").read_text(), "pypi.org/** GET\n")
+        self.assertFalse((sdir / "journal.jsonl").exists(), "a refused method acted")
+
+    def test_malformed_queries_are_400(self):
+        self.write_session("s3")
+        for path, why in self.BAD_QUERIES:
+            with self.subTest(why):
+                resp, _ = self.request(path)
+                self.assertEqual(resp.status, 400, path)
+
+    def test_proxy_running_is_the_control_sockets_answer(self):
+        """A proxy.json record alone is no proof: its pid may be recycled. Only an
+        answer on the control socket reads as running."""
+        # (label, proxy.json present, control socket answers, reads as running).
+        cases = (("no record, no socket", False, False, False),
+                 ("a stale record alone", True, False, False),
+                 ("a record and a live socket", True, True, True))
         live = self.events_file("events-live.jsonl")
-        self.proxy_meta(events=live)
-        _, got = self.get_json("/api/sessions")
-        self.assertTrue(got["proxy"]["running"])
-        self.assertEqual(got["proxy"]["events"], str(live))
-        self.assertEqual(got["proxy"]["ports"][0], 8090)
+        for label, record, answers, running in cases:
+            with self.subTest(label):
+                PATHS.PROXY_JSON.unlink(missing_ok=True)
+                if record:
+                    self.proxy_meta(events=live)
+                with contextlib.ExitStack() as stack:
+                    if answers:
+                        stack.callback(_ControlSock(PATHS.PROXY_SOCK).close)
+                    resp, got = self.get_json("/api/sessions")
+                self.assertEqual(resp.status, 200)
+                self.assertIs(got["proxy"]["running"], running)
+                if running:
+                    self.assertEqual(got["proxy"]["events"], str(live))
+                    self.assertEqual(got["proxy"]["ports"][0], 8090)
+                else:
+                    self.assertIsNone(got["proxy"]["pid"])
 
-    def test_stale_proxy_json_alone_does_not_read_as_running(self):
-        self.proxy_meta(events=self.events_file("events-live.jsonl"))
-        _, got = self.get_json("/api/sessions")           # record exists, socket doesn't
-        self.assertFalse(got["proxy"]["running"])
+    def test_history_pages_carry_the_live_cursor(self):
+        """/api/events and /api/capture each read their own trail only, and name the
+        live file's end as the cursor the stream resumes from; null with no proxy."""
+        for key, other, history, _, record in TRAILS:
+            with self.subTest(history):
+                self.empty_log_dir()
+                self.events_file(f"{key}-01.jsonl", record(id="a"), record(id="b"))
+                self.events_file(f"{other}-01.jsonl", record(id="other-trail"))
+                _, got = self.get_json(history)
+                self.assertEqual([r["id"] for r in got["events"]], ["a", "b"])
+                self.assertIsNone(got["cursor"])
+                live = self.events_file(f"{key}-02.jsonl", record(id="c"))
+                self.proxy_meta(**{key: str(live)})
+                _, got = self.get_json(history)
+                self.assertEqual([r["id"] for r in got["events"]], ["a", "b", "c"])
+                self.assertEqual(got["cursor"], f"{key}-02.jsonl:{live.stat().st_size}")
 
-    def test_events_returns_history_and_the_live_cursor(self):
-        self.events_file("events-01.jsonl", event(id="a"), event(id="b", session=None))
-        live = self.events_file("events-02.jsonl", event(id="c"))
-        self.proxy_meta(events=live)
-        resp, got = self.get_json("/api/events")
-        self.assertEqual(resp.status, 200)
-        self.assertEqual([r["id"] for r in got["events"]], ["a", "b", "c"])
-        self.assertEqual(got["cursor"], f"events-02.jsonl:{live.stat().st_size}")
-
-    def test_events_cursor_is_null_without_a_proxy(self):
-        self.events_file("events-01.jsonl", event(id="a"))
-        _, got = self.get_json("/api/events")
-        self.assertIsNone(got["cursor"])
-
-    def test_events_filters_reach_the_records(self):
+    def test_events_queries_reach_the_filters(self):
         self.events_file("events-01.jsonl",
-                         event(id="a", session="demo", decision="allow"),
-                         event(id="b", session=None, decision="deny"),
+                         event(id="a", session="demo", decision="allow",
+                               ts="2026-08-04T12:00:00+00:00"),
+                         event(id="b", session=None, decision="deny",
+                               ts="2026-08-04T13:00:00+00:00"),
                          event(id="c", session="demo", decision="deny",
-                               host="pypi.org", method="POST"))
+                               host="pypi.org", method="POST",
+                               ts="2026-08-04T14:00:00+00:00"))
         for query, want in (("session=demo", ["a", "c"]),
                             ("session=null", ["b"]),
                             ("decision=deny", ["b", "c"]),
                             ("method=post", ["c"]),
                             ("host=pypi", ["c"]),
                             ("session=demo&decision=deny", ["c"]),
-                            ("limit=1", ["c"])):
-            _, got = self.get_json(f"/api/events?{query}")
-            self.assertEqual([r["id"] for r in got["events"]], want, query)
-
-    def test_events_time_window(self):
-        self.events_file("events-01.jsonl",
-                         event(id="a", ts="2026-08-04T12:00:00+00:00"),
-                         event(id="b", ts="2026-08-04T14:00:00+00:00"))
-        _, got = self.get_json("/api/events?since=2026-08-04T13:00:00%2b00:00")
-        self.assertEqual([r["id"] for r in got["events"]], ["b"])
-        _, got = self.get_json("/api/events?until=2026-08-04T13:00:00%2b00:00")
-        self.assertEqual([r["id"] for r in got["events"]], ["a"])
-
-    def test_events_rejects_a_naive_since_with_400(self):
-        resp, got = self.get_json("/api/events?since=2026-08-04T13:00:00")
-        self.assertEqual(resp.status, 400)
-        self.assertIn("offset", got["error"])
-        resp, _ = self.get_json("/api/events?until=2026-08-04T13:00:00")
-        self.assertEqual(resp.status, 400)
-        resp, _ = self.get_json("/api/events?since=yesterday")
-        self.assertEqual(resp.status, 400)
-
-    def test_events_rejects_a_broken_limit(self):
-        for query in ("limit=many", "limit=0", "limit=-3"):
-            resp, _ = self.request(f"/api/events?{query}")
-            self.assertEqual(resp.status, 400, query)
+                            ("limit=1", ["c"]),
+                            ("since=2026-08-04T12:30:00%2b00:00", ["b", "c"]),
+                            ("until=2026-08-04T13:30:00%2b00:00", ["a", "b"])):
+            with self.subTest(query):
+                _, got = self.get_json(f"/api/events?{query}")
+                self.assertEqual([r["id"] for r in got["events"]], want)
 
     def test_events_limit_is_capped(self):
-        self.events_file("events-01.jsonl", event(id="a"))
-        resp, got = self.get_json(f"/api/events?limit={UI.UI_EVENTS_LIMIT_MAX * 10}")
+        self.events_file("events-01.jsonl", *(event(id=f"r{i}") for i in range(3)))
+        with mock.patch.object(UI, "UI_EVENTS_LIMIT_MAX", 2):
+            resp, got = self.get_json("/api/events?limit=1000")
         self.assertEqual(resp.status, 200)
-        self.assertEqual(len(got["events"]), 1)
+        self.assertEqual([r["id"] for r in got["events"]], ["r1", "r2"])
 
 
 # -- SSE over a raw socket -------------------------------------------------------------
@@ -491,11 +612,8 @@ class UiStreamTest(UiServerTest):
     def setUp(self):
         super().setUp()
         # Real time still passes; only the waits shrink so the suite stays fast.
-        self._patches = [mock.patch.object(UI, "UI_STREAM_POLL", 0.02),
-                         mock.patch.object(UI, "UI_STREAM_HEARTBEAT", 0.2)]
-        for p in self._patches:
-            p.start()
-            self.addCleanup(p.stop)
+        self.enterContext(mock.patch.object(UI, "UI_STREAM_POLL", 0.02))
+        self.enterContext(mock.patch.object(UI, "UI_STREAM_HEARTBEAT", 0.2))
 
     def sse_open(self, cursor_header=None, cursor_param=None, endpoint="/api/stream"):
         """Open an SSE endpoint raw; return the socket once the response head + the
@@ -537,16 +655,26 @@ class UiStreamTest(UiServerTest):
         return data
 
     def test_records_arrive_as_frames_with_cursor_ids(self):
-        live = self.events_file("events-live.jsonl")
-        self.proxy_meta(events=live)
-        s, _ = self.sse_open(cursor_param="events-live.jsonl:0")   # the /api/events handover
-        line = json.dumps(event(id="a"))
-        with open(live, "a") as fh:
-            fh.write(line + "\n")
-        frame = f"id: events-live.jsonl:{len(line) + 1}\ndata: {line}\n\n"
-        data = self.read_until(s, frame.encode())
-        self.assertNotIn(b"event: reset", data,
-                         "a cursor for the live file resumes, it does not reset")
+        """Each stream follows its own trail: a record on the other one never shows."""
+        for key, other, _, stream, record in TRAILS:
+            with self.subTest(stream):
+                self.empty_log_dir()
+                live = self.events_file(f"{key}-live.jsonl")
+                noise = self.events_file(f"{other}-live.jsonl")
+                self.proxy_meta(**{key: str(live), other: str(noise)})
+                # The cursor is the /api/events (or /api/capture) handover.
+                s, _ = self.sse_open(cursor_param=f"{key}-live.jsonl:0", endpoint=stream)
+                with open(noise, "a") as fh:
+                    fh.write(json.dumps(record(id="noise")) + "\n")
+                line = json.dumps(record(id="signal"))
+                with open(live, "a") as fh:
+                    fh.write(line + "\n")
+                frame = f"id: {key}-live.jsonl:{len(line) + 1}\ndata: {line}\n\n"
+                data = self.read_until(s, frame.encode())
+                s.close()
+                self.assertNotIn(b"noise", data)
+                self.assertNotIn(b"event: reset", data,
+                                 "a cursor for the live file resumes, it does not reset")
 
     def test_heartbeats_flow_while_no_proxy_runs(self):
         s, _ = self.sse_open()                       # no proxy.json at all
@@ -581,76 +709,69 @@ class UiStreamTest(UiServerTest):
         self.assertNotIn(b'"id": "x"', data, "the old file's history is not replayed")
 
 
-# -- the static routes ----------------------------------------------------------------
-
-class UiWave2StaticTest(UiServerTest):
-
-    def test_new_routes_serve_javascript(self):
-        for path in ("/router.js", "/capture.js", "/pricing.js", "/render.js",
-                     "/views/overview.js", "/views/session.js", "/views/calls.js"):
-            resp, body = self.request(path)
-            self.assertEqual(resp.status, 200, path)
-            self.assertEqual(body.decode(), self.assets[path.lstrip("/")], path)
-            self.assertTrue(resp.headers["Content-Type"].startswith("text/javascript"),
-                            path)
-            self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
-
-    def test_traversal_and_test_files_stay_unserved(self):
-        PATHS.PROXY_JSON.write_text("{}")                   # a real target for the traversal
-        (UI.UI_DIR / "store.test.js").write_text("export {};\n")
-        (UI.UI_DIR / "fixtures.test.js").write_text("export {};\n")
-        for path in ("/views/../store.js", "/views/../../.silkgate/proxy.json",
-                     "/store.test.js", "/fixtures.test.js", "/views/",
-                     "/views/nope.js"):
-            resp, _ = self.request(path)
-            self.assertEqual(resp.status, 404, path)
-
-
 # -- CSRF / rebinding ------------------------------------------------------------------
 
-class UiCsrfTest(UiServerTest):
+class UiGuardTest(UiServerTest):
+    """What a hostile web page can send through the host's browser: a foreign Origin,
+    or a DNS-rebound name in Host. Either is refused before any route runs."""
 
-    def test_evil_origin_is_403_on_get_and_post(self):
-        for path, method in (("/", "GET"), ("/api/sessions", "GET"),
-                             ("/api/session/x/freeze", "POST"),
-                             ("/api/session/x/resume", "POST"),
-                             ("/api/session/x/down", "POST"),
-                             ("/api/session/x/diff", "POST"),
-                             ("/api/session/x/exec/cafe1234/kill", "POST")):
-            resp, body = self.request(path, method=method,
-                                      headers={"Origin": "https://evil.example"})
-            self.assertEqual(resp.status, 403, path)
-            self.assertIn("forbidden", json.loads(body)["error"])
+    # (label, request headers). http.client sends a loopback Host unless one is given.
+    FOREIGN = (
+        ("a foreign origin", {"Origin": "https://evil.example"}),
+        ("a null origin", {"Origin": "null"}),
+        ("an origin with loopback as a subdomain", {"Origin": "http://127.0.0.1.evil.example"}),
+        ("an origin with loopback as userinfo", {"Origin": "http://localhost@evil.example"}),
+        ("a loopback origin on a non-web scheme", {"Origin": "ftp://127.0.0.1"}),
+        ("a file origin", {"Origin": "file://"}),
+        ("a rebound host", {"Host": "evil.example"}),
+        ("a rebound host with a port", {"Host": "evil.example:8642"}),
+        ("a private address host", {"Host": "10.1.2.3:80"}),
+        ("a host with loopback as a subdomain", {"Host": "127.0.0.1.evil.example"}),
+        ("an empty host", {"Host": ""}),
+    )
 
-    def test_rebound_host_is_403(self):
-        for host in ("evil.example", "evil.example:8642", "10.1.2.3:80"):
-            resp, _ = self.request("/api/sessions", headers={"Host": host})
-            self.assertEqual(resp.status, 403, host)
+    # (method, path): every route, the static ones and the control plane included.
+    ROUTES = (
+        ("GET", "/"), ("GET", "/app.js"), ("GET", "/api/sessions"), ("GET", "/api/events"),
+        ("GET", "/api/capture"), ("GET", "/api/stream"), ("GET", "/api/capture/stream"),
+        ("GET", "/api/metrics"), ("GET", "/api/search?q=pypi"), ("GET", "/api/session/s9"),
+        ("GET", "/api/session/s9/output"),
+        ("POST", "/api/session/s9/freeze"), ("POST", "/api/session/s9/resume"),
+        ("POST", "/api/session/s9/down"), ("POST", "/api/session/s9/diff"),
+        ("POST", "/api/session/s9/exec/cafe1234/kill"),
+    )
 
-    def test_loopback_host_without_origin_passes(self):
-        resp, _ = self.request("/api/sessions")     # http.client sends Host itself
-        self.assertEqual(resp.status, 200)
-        for host in ("localhost:1", "127.0.0.1", "[::1]:8642"):
-            resp, _ = self.request("/api/sessions", headers={"Host": host})
-            self.assertEqual(resp.status, 200, host)
+    # (label, request headers) that a loopback client sends. Each must pass.
+    LOOPBACK = (
+        ("http.client's own Host", {}),
+        ("localhost with a port", {"Host": "localhost:1"}),
+        ("127.0.0.1 without a port", {"Host": "127.0.0.1"}),
+        ("bracketed ::1", {"Host": "[::1]:8642"}),
+        ("a loopback origin", {"Origin": "http://127.0.0.1:8642"}),
+        ("a localhost https origin", {"Origin": "https://localhost"}),
+    )
 
-    def test_loopback_origin_passes(self):
-        resp, _ = self.request("/api/sessions",
-                               headers={"Origin": f"http://127.0.0.1:{self.port}"})
-        self.assertEqual(resp.status, 200)
+    def test_foreign_requests_are_refused_on_every_route(self):
+        sdir = self.write_session("s9", rules="pypi.org/** GET\n", **_BRANCH_META)
+        reached = self.stub_guest_seams()
+        for label, headers in self.FOREIGN:
+            for method, path in self.ROUTES:
+                with self.subTest(label, route=f"{method} {path}"):
+                    resp, body = self.request(path, method=method, headers=headers)
+                    self.assertEqual(resp.status, 403)
+                    self.assertEqual(json.loads(body), {"error": "forbidden"})
+        self.assertEqual(reached, [], "a refused request reached a guest seam")
+        self.assertEqual((sdir / "rules.txt").read_text(), "pypi.org/** GET\n")
+        self.assertFalse((sdir / "journal.jsonl").exists(), "a refused request acted")
 
-    def test_null_origin_is_403(self):
-        resp, _ = self.request("/api/sessions", headers={"Origin": "null"})
-        self.assertEqual(resp.status, 403)
-
-    def test_put_stays_405_and_post_off_the_control_plane_too(self):
-        resp, _ = self.request("/api/session/x/freeze", method="PUT")
-        self.assertEqual(resp.status, 405)
-        resp, _ = self.request("/api/events", method="POST")
-        self.assertEqual(resp.status, 405)
+    def test_loopback_requests_pass(self):
+        for label, headers in self.LOOPBACK:
+            with self.subTest(label):
+                resp, _ = self.request("/api/sessions", headers=headers)
+                self.assertEqual(resp.status, 200)
 
 
-# -- /api/sessions extensions -----------------------------------------------------------
+# -- /api/sessions --------------------------------------------------------------------
 
 class UiSessionsListTest(UiServerTest):
 
@@ -658,22 +779,11 @@ class UiSessionsListTest(UiServerTest):
         self.write_session("foo", last_rc=7)
         self.write_session("bar")
         _, got = self.get_json("/api/sessions")
+        self.assertEqual([s["name"] for s in got["sessions"]], ["bar", "foo"])
         by_name = {s["name"]: s for s in got["sessions"]}
         self.assertEqual(by_name["foo"]["state"], "live")
         self.assertEqual(by_name["foo"]["last_rc"], 7)
         self.assertNotIn("last_rc", by_name["bar"])
-
-    def test_frozen_rows_say_so_and_resume_restores_live(self):
-        self.write_session("foo")
-        resp, _ = self.request("/api/session/foo/freeze", method="POST")
-        self.assertEqual(resp.status, 200)
-        _, got = self.get_json("/api/sessions")
-        self.assertEqual(got["sessions"][0]["state"], "frozen",
-                         "the row reports the real state, not a stamp")
-        resp, _ = self.request("/api/session/foo/resume", method="POST")
-        self.assertEqual(resp.status, 200)
-        _, got = self.get_json("/api/sessions")
-        self.assertEqual(got["sessions"][0]["state"], "live")
 
     def test_archived_rows_are_the_newest_fifty_reduced(self):
         old = [self.write_archive(f"s{i}")[0] for i in range(3)]
@@ -702,8 +812,31 @@ class UiSessionsListTest(UiServerTest):
 
 class UiSessionDetailTest(UiServerTest):
 
+    # (label, archived, the operator's brief.md, the workspace's BRIEF.md, the briefs
+    # map as {key: (source, text)}). The workspace brief is guest-writable: it is the
+    # fallback for a live session with no operator brief, and labeled so.
+    BRIEF_CASES = (
+        ("the workspace brief is the live fallback",
+         False, None, "# guest-authored\n", {"workspace": ("workspace", "# guest-authored\n")}),
+        ("an operator brief beats the fallback",
+         False, "# the operator's ask\n", "# guest-authored\n",
+         {"default": ("default", "# the operator's ask\n")}),
+        ("an archived session has no fallback",
+         True, None, "# too late\n", {}),
+        ("an archived operator brief still serves",
+         True, "# archived ask\n", None, {"default": ("default", "# archived ask\n")}),
+    )
+
+    # Idents that name no session. Each is a 404 on every endpoint, never a path.
+    UNKNOWN_IDENTS = ("..", ".", "no-such", "20990101T000000Z-gone-abcdef", "a" * 33,
+                      "x%2f..%2fy", "planted")
+    IDENT_ROUTES = (("GET", "/api/session/{}"), ("GET", "/api/session/{}/output"),
+                    ("POST", "/api/session/{}/freeze"), ("POST", "/api/session/{}/resume"),
+                    ("POST", "/api/session/{}/down"), ("POST", "/api/session/{}/diff"),
+                    ("POST", "/api/session/{}/exec/cafe1234/kill"))
+
     def test_live_session_detail(self):
-        sdir = self.write_session("s1", rules="pypi.org/** GET\n")
+        self.write_session("s1", rules="pypi.org/** GET\n")
         SESSIONS._journal("s1", "created", meta={})
         SESSIONS._journal("s1", "exec_start", exec_id="cafe1234", argv=["true"])
         cap = self.events_file("capture-01.jsonl")
@@ -719,31 +852,32 @@ class UiSessionDetailTest(UiServerTest):
         self.assertEqual(got["pointers"]["captures"], [str(cap)])
         self.assertIsNone(got["pointers"]["events"], "no proxy runs")
 
-    def test_frozen_live_session_reports_frozen_and_archived_stays_archived(self):
-        self.write_session("s7")
-        resp, _ = self.request("/api/session/s7/freeze", method="POST")
-        self.assertEqual(resp.status, 200)
-        _, got = self.get_json("/api/session/s7")
-        self.assertEqual(got["state"], "frozen")
-        sid, _ = self.write_archive("oldf")
+    def test_archived_session_detail(self):
+        sid, adir = self.write_archive("olda")
+        (adir / "rules.txt").write_text("RULES\n")
+        SESSIONS._journal_into(adir, "down")
         _, got = self.get_json(f"/api/session/{sid}")
-        self.assertEqual(got["state"], "archived",
-                         "frozen is a live-session state; archive is placement")
+        self.assertEqual(got["state"], "archived")
+        self.assertEqual(got["session"]["sid"], sid)
+        self.assertEqual([r["event"] for r in got["journal"]], ["down"])
+        self.assertEqual(got["rules"], "RULES\n")
 
-    def test_default_brief_is_keyed_and_labeled_and_beats_the_fallback(self):
-        sdir = self.write_session("s2", workspace=str(self.root / "ws"))
-        (self.root / "ws").mkdir()
-        (self.root / "ws" / "BRIEF.md").write_text("# from the guest\n")
-        (sdir / "brief.md").write_bytes(b"# the operator's ask\n")
-        _, got = self.get_json("/api/session/s2")
-        self.assertEqual(sorted(got["briefs"]), ["default"],
-                         "an operator brief exists, so the fallback stays out")
-        entry = got["briefs"]["default"]
-        self.assertEqual(entry["source"], "default")
-        self.assertEqual(entry["text"], "# the operator's ask\n")
-        self.assertEqual(entry["sha256"],
-                         hashlib.sha256(b"# the operator's ask\n").hexdigest())
-        self.assertFalse(entry["truncated"])
+    def test_brief_sources(self):
+        for i, (label, archived, operator, workspace, want) in enumerate(self.BRIEF_CASES):
+            with self.subTest(label):
+                ws = self.root / f"ws{i}"
+                ws.mkdir()
+                if workspace is not None:
+                    (ws / "BRIEF.md").write_text(workspace)
+                if archived:
+                    ident, sdir = self.write_archive(f"b{i}", workspace=str(ws))
+                else:
+                    ident, sdir = f"b{i}", self.write_session(f"b{i}", workspace=str(ws))
+                if operator is not None:
+                    (sdir / "brief.md").write_text(operator)
+                _, got = self.get_json(f"/api/session/{ident}")
+                self.assertEqual({k: (v["source"], v["text"]) for k, v in got["briefs"].items()},
+                                 want)
 
     def test_exec_briefs_are_keyed_by_exec_id_with_journaled_sources(self):
         sdir = self.write_session("s6")
@@ -770,16 +904,7 @@ class UiSessionDetailTest(UiServerTest):
             got["briefs"]["cafe1234"]["sha256"],
             hashlib.sha256(b"# exec one's own ask\n").hexdigest(),
             "the sha covers the bytes served")
-
-    def test_workspace_brief_is_the_live_fallback(self):
-        self.write_session("s3", workspace=str(self.root / "ws"))
-        (self.root / "ws").mkdir()
-        (self.root / "ws" / "BRIEF.md").write_text("# guest-authored\n")
-        _, got = self.get_json("/api/session/s3")
-        self.assertEqual(sorted(got["briefs"]), ["workspace"])
-        self.assertEqual(got["briefs"]["workspace"]["source"], "workspace",
-                         "guest-writable, and the label says so")
-        self.assertEqual(got["briefs"]["workspace"]["text"], "# guest-authored\n")
+        self.assertFalse(got["briefs"]["cafe1234"]["truncated"])
 
     def test_symlinked_workspace_brief_is_not_followed(self):
         secret = self.root / "secret.txt"
@@ -798,51 +923,37 @@ class UiSessionDetailTest(UiServerTest):
             b"y" * (UI.UI_BRIEF_MAX_BYTES + 5))
         _, got = self.get_json("/api/session/s5")
         for key in ("default", "cafe1234"):
-            self.assertTrue(got["briefs"][key]["truncated"], key)
-            self.assertEqual(len(got["briefs"][key]["text"]),
-                             UI.UI_BRIEF_MAX_BYTES, key)
+            with self.subTest(key):
+                self.assertTrue(got["briefs"][key]["truncated"])
+                self.assertEqual(len(got["briefs"][key]["text"]), UI.UI_BRIEF_MAX_BYTES)
 
-    def test_archived_session_detail_without_workspace_fallback(self):
-        sid, adir = self.write_archive("olda", workspace=str(self.root / "ws"))
-        (self.root / "ws").mkdir()
-        (self.root / "ws" / "BRIEF.md").write_text("# too late\n")
-        (adir / "rules.txt").write_text("RULES\n")
-        SESSIONS._journal_into(adir, "down")
-        _, got = self.get_json(f"/api/session/{sid}")
-        self.assertEqual(got["state"], "archived")
-        self.assertEqual(got["session"]["sid"], sid)
-        self.assertEqual([r["event"] for r in got["journal"]], ["down"])
-        self.assertEqual(got["rules"], "RULES\n")
-        self.assertEqual(got["briefs"], {}, "the fallback is for live sessions alone")
-
-    def test_archived_briefs_still_serve(self):
-        sid, adir = self.write_archive("oldb")
-        (adir / "brief.md").write_bytes(b"# archived ask\n")
-        (adir / "briefs").mkdir()
-        (adir / "briefs" / "cafe1234.md").write_bytes(b"# archived exec ask\n")
-        _, got = self.get_json(f"/api/session/{sid}")
-        self.assertEqual(got["briefs"]["default"]["source"], "default")
-        self.assertEqual(got["briefs"]["cafe1234"]["text"], "# archived exec ask\n")
-
-    def test_bad_idents_are_404_never_paths(self):
-        for ident in ("..", "no-such", "20990101T000000Z-gone-abcdef",
-                      "a" * 33, "x%2f..%2fy"):
-            resp, _ = self.get_json(f"/api/session/{ident}")
-            self.assertEqual(resp.status, 404, ident)
-
-    def test_planted_meta_is_refused_as_404(self):
-        sdir = SESSIONS.session_dir("evil")
+    def test_unknown_idents_are_404_on_every_endpoint(self):
+        """A planted meta.json naming another session is refused like no session."""
+        sdir = SESSIONS.session_dir("planted")
         sdir.mkdir(parents=True)
         SESSIONS._write_json(sdir / "meta.json", {"name": "other"})
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            resp, _ = self.get_json("/api/session/evil")
-        self.assertEqual(resp.status, 404)
+        reached = self.stub_guest_seams()
+        with contextlib.redirect_stderr(io.StringIO()):
+            for ident in self.UNKNOWN_IDENTS:
+                for method, route in self.IDENT_ROUTES:
+                    path = route.format(ident)
+                    with self.subTest(f"{method} {path}"):
+                        resp, _ = self.request(path, method=method)
+                        self.assertEqual(resp.status, 404)
+        self.assertEqual(reached, [])
 
 
 # -- /api/session/<ident>/output --------------------------------------------------------
 
 class UiOutputTest(UiServerTest):
+
+    # (label, what msb answers, status, payload). Either answer is cached for the TTL.
+    LIVE_CASES = (
+        ("msb answered", (["line"], None), 200,
+         {"source": "live", "lines": ["line"], "truncated": False}),
+        ("msb failed", (None, "sandbox gone"), 502,
+         {"error": "cannot read guest output: sandbox gone"}),
+    )
 
     def test_archived_output_reads_the_snapshot(self):
         sid, adir = self.write_archive("olda")
@@ -854,44 +965,27 @@ class UiOutputTest(UiServerTest):
         self.assertEqual(got["lines"], ["one", "two", "three"])
         self.assertFalse(got["truncated"])
 
-    def test_live_output_is_cached_per_ttl(self):
-        self.write_session("s1")
-        calls = []
+    def test_live_output_costs_one_msb_call_per_ttl(self):
+        """N open tabs cost one subprocess per TTL, and a dead sandbox is not re-poked
+        every poll."""
+        for i, (label, answer, status, payload) in enumerate(self.LIVE_CASES):
+            with self.subTest(label):
+                self.write_session(f"o{i}")
+                calls = []
 
-        def fake_logs(sandbox, tail_n=None, since=None):
-            calls.append((sandbox, tail_n))
-            return ["line"], None
+                def fake_logs(sandbox, tail_n=None, since=None):
+                    calls.append((sandbox, tail_n))
+                    return answer
 
-        with mock.patch.object(VM, "_run_msb_logs", fake_logs):
-            _, got = self.get_json("/api/session/s1/output")
-            _, again = self.get_json("/api/session/s1/output")
-        self.assertEqual(got["source"], "live")
-        self.assertEqual(got["lines"], ["line"])
-        self.assertFalse(got["truncated"], "a short tail means msb had no more")
-        self.assertEqual(calls, [("sg-s1", UI.UI_OUTPUT_TAIL)],
-                         "two requests inside the TTL cost one msb call")
-        self.assertEqual(again, got)
+                with mock.patch.object(VM, "_run_msb_logs", fake_logs):
+                    resp, got = self.get_json(f"/api/session/o{i}/output")
+                    again, cached = self.get_json(f"/api/session/o{i}/output")
+                self.assertEqual((resp.status, got), (status, payload))
+                self.assertEqual((again.status, cached), (status, payload))
+                self.assertEqual(calls, [(f"sg-o{i}", UI.UI_OUTPUT_TAIL)])
 
-    def test_live_failure_is_502_and_cached(self):
-        self.write_session("s2")
-        calls = []
-
-        def dead(sandbox, tail_n=None, since=None):
-            calls.append(sandbox)
-            return None, "sandbox gone"
-
-        with mock.patch.object(VM, "_run_msb_logs", dead):
-            resp, got = self.get_json("/api/session/s2/output")
-            self.get_json("/api/session/s2/output")
-        self.assertEqual(resp.status, 502)
-        self.assertIn("sandbox gone", got["error"])
-        self.assertEqual(len(calls), 1, "a dead sandbox is not re-poked every poll")
-
-    def test_tail_is_validated_and_capped(self):
+    def test_tail_is_capped(self):
         self.write_session("s3")
-        for query in ("tail=abc", "tail=0", "tail=-1"):
-            resp, _ = self.request(f"/api/session/s3/output?{query}")
-            self.assertEqual(resp.status, 400, query)
         seen = []
 
         def fake_logs(sandbox, tail_n=None, since=None):
@@ -902,14 +996,18 @@ class UiOutputTest(UiServerTest):
             self.get_json("/api/session/s3/output?tail=999999")
         self.assertEqual(seen, [UI.UI_OUTPUT_TAIL_MAX])
 
-    def test_unknown_ident_is_404(self):
-        resp, _ = self.get_json("/api/session/none/output")
-        self.assertEqual(resp.status, 404)
-
 
 # -- /api/metrics ------------------------------------------------------------------------
 
 class UiMetricsTest(UiServerTest):
+
+    # (label, what msb answers, the rows served). Either answer is cached for the TTL.
+    TTL_CASES = (
+        ("msb answered: its sandbox row becomes the session's",
+         [{"name": "sg-s1", "cpu_pct": 12, "mem_mib": 256}],
+         [{"session": "s1", "cpu_pct": 12, "mem_mib": 256}]),
+        ("msb failed: a hung msb is not re-poked", None, []),
+    )
 
     def test_empty_registry_skips_the_subprocess(self):
         calls = []
@@ -922,36 +1020,23 @@ class UiMetricsTest(UiServerTest):
         self.assertIn("sampled", got)
         self.assertEqual(calls, [], "no live sessions: nothing to ask msb about")
 
-    def test_two_requests_inside_the_ttl_cost_one_seam_call(self):
+    def test_one_msb_call_per_ttl(self):
         self.write_session("s1")
-        calls = []
+        for label, answer, rows in self.TTL_CASES:
+            with self.subTest(label):
+                UI._METRICS_CACHE.update(at=None, payload=None)
+                calls = []
 
-        def fake_metrics():
-            calls.append(1)
-            return [{"name": "sg-s1", "cpu_pct": 12, "mem_mib": 256}]
+                def fake_metrics():
+                    calls.append(1)
+                    return answer
 
-        with mock.patch.object(UI, "_run_msb_metrics", fake_metrics):
-            _, first = self.get_json("/api/metrics")
-            _, second = self.get_json("/api/metrics")
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(first["metrics"],
-                         [{"session": "s1", "cpu_pct": 12, "mem_mib": 256}],
-                         "msb's sandbox row becomes the session's, renamed")
-        self.assertEqual(second, first)
-
-    def test_failure_is_cached_too(self):
-        self.write_session("s1")
-        calls = []
-
-        def broken():
-            calls.append(1)
-            return None
-
-        with mock.patch.object(UI, "_run_msb_metrics", broken):
-            _, got = self.get_json("/api/metrics")
-            self.get_json("/api/metrics")
-        self.assertEqual(got["metrics"], [])
-        self.assertEqual(len(calls), 1, "a hung msb is not re-poked inside the TTL")
+                with mock.patch.object(UI, "_run_msb_metrics", fake_metrics):
+                    _, first = self.get_json("/api/metrics")
+                    _, second = self.get_json("/api/metrics")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(first["metrics"], rows)
+                self.assertEqual(second, first)
 
     def test_memory_gauge_is_served_as_rss_beside_an_untouched_limit(self):
         """msb's memory gauge is the VMM process's host RSS, which can honestly read
@@ -971,57 +1056,60 @@ class UiMetricsTest(UiServerTest):
 
 # -- /api/session/<ident>/diff ------------------------------------------------------------
 
-_BASE = "0" * 40
-
-
 class UiDiffTest(UiServerTest):
 
-    def post_json(self, path, headers=None):
-        resp, body = self.request(path, method="POST", headers=headers)
-        return resp, json.loads(body)
+    # (label, meta fields) of a live session with a git checkout in the guest.
+    GUEST_CASES = (
+        ("a branch session", {**_BRANCH_META, "workspace_derived": True}),
+        ("a checkout session", {"checkout": "HEAD", "base": _BASE, "git_dir": "/g/.git"}),
+    )
+
+    # (label, archived, meta fields, error fragment). Every seam is stubbed to fail.
+    REFUSALS = (
+        ("a live session without git", False, {}, "no git checkout"),
+        ("the guest did not answer", False, {**_BRANCH_META, "workspace_derived": True},
+         "guest did not answer"),
+        ("an archived session without a branch", True, {}, "no branch"),
+        ("an archived branch never harvested", True, _BRANCH_META, "never harvested"),
+        ("the host git failed", True, {**_BRANCH_META, "branch_ingested": "1" * 40},
+         "host git diff failed"),
+    )
 
     def branch_session(self, name="b1"):
-        return self.write_session(name, branch="agent/x", base=_BASE,
-                                  git_dir="/g/.git", workspace="/w",
-                                  workspace_derived=True)
+        return self.write_session(name, **_BRANCH_META, workspace_derived=True)
 
-    def test_live_branch_diff_is_guest_mode(self):
-        self.branch_session()
-        seen = {}
+    def test_live_git_session_diffs_in_the_guest(self):
+        for i, (label, fields) in enumerate(self.GUEST_CASES):
+            with self.subTest(label):
+                self.write_session(f"g{i}", **fields)
+                seen = []
 
-        def fake_diff(meta):
-            seen["meta"] = meta
-            return " M a.py\n", "diff --git a/a.py b/a.py\n", None
+                def fake_diff(meta):
+                    seen.append(meta["name"])
+                    return " M a.py\n", "diff --git a/a.py b/a.py\n", None
 
-        with mock.patch.object(UI, "_diff_in_guest", fake_diff):
-            resp, got = self.post_json("/api/session/b1/diff")
-        self.assertEqual(resp.status, 200)
-        self.assertEqual(got, {"mode": "guest", "status": " M a.py\n",
-                               "diff": "diff --git a/a.py b/a.py\n",
-                               "truncated": False})
-        self.assertEqual(seen["meta"]["name"], "b1")
+                with mock.patch.object(UI, "_diff_in_guest", fake_diff):
+                    resp, got = self.post_json(f"/api/session/g{i}/diff")
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(got, {"mode": "guest", "status": " M a.py\n",
+                                       "diff": "diff --git a/a.py b/a.py\n",
+                                       "truncated": False})
+                self.assertEqual(seen, [f"g{i}"])
 
-    def test_live_checkout_diff_is_guest_mode_too(self):
-        self.write_session("c1", checkout="HEAD", base=_BASE, git_dir="/g/.git")
-        with mock.patch.object(UI, "_diff_in_guest",
-                               lambda meta: ("", "the diff", None)):
-            resp, got = self.post_json("/api/session/c1/diff")
-        self.assertEqual(resp.status, 200)
-        self.assertEqual(got["mode"], "guest")
-
-    def test_live_session_without_git_is_409(self):
-        self.write_session("p1")
-        resp, got = self.post_json("/api/session/p1/diff")
-        self.assertEqual(resp.status, 409)
-        self.assertIn("no git", got["error"])
-
-    def test_guest_failure_is_409(self):
-        self.branch_session()
-        with mock.patch.object(UI, "_diff_in_guest",
-                               lambda meta: (None, None, "guest did not answer")):
-            resp, got = self.post_json("/api/session/b1/diff")
-        self.assertEqual(resp.status, 409)
-        self.assertIn("guest did not answer", got["error"])
+    def test_refusals_are_409(self):
+        self.enterContext(mock.patch.object(
+            UI, "_diff_in_guest", lambda meta: (None, None, "guest did not answer")))
+        self.enterContext(mock.patch.object(GIT, "_git", lambda *a: None))
+        for i, (label, archived, fields, fragment) in enumerate(self.REFUSALS):
+            with self.subTest(label):
+                if archived:
+                    ident, _ = self.write_archive(f"r{i}", **fields)
+                else:
+                    ident = f"r{i}"
+                    self.write_session(ident, **fields)
+                resp, got = self.post_json(f"/api/session/{ident}/diff")
+                self.assertEqual(resp.status, 409)
+                self.assertIn(fragment, got["error"])
 
     def test_diff_is_capped_and_marked_truncated(self):
         self.branch_session()
@@ -1043,9 +1131,7 @@ class UiDiffTest(UiServerTest):
         self.assertIn("already running", got["error"])
 
     def test_archived_ingested_branch_diffs_on_the_host(self):
-        sid, _ = self.write_archive("olda", branch="agent/x", base=_BASE,
-                                    git_dir="/g/.git", workspace="/w",
-                                    branch_ingested="1" * 40)
+        sid, _ = self.write_archive("olda", **_BRANCH_META, branch_ingested="1" * 40)
         seen = {}
 
         def fake_git(git_dir, *argv):
@@ -1061,67 +1147,36 @@ class UiDiffTest(UiServerTest):
         self.assertEqual(seen["argv"],
                          ("diff", f"{_BASE}..refs/heads/agent/x"))
 
-    def test_archived_never_harvested_is_409(self):
-        sid, _ = self.write_archive("oldb", branch="agent/x", base=_BASE,
-                                    git_dir="/g/.git", workspace="/w")
-        resp, got = self.post_json(f"/api/session/{sid}/diff")
-        self.assertEqual(resp.status, 409)
-        self.assertIn("never harvested", got["error"])
-
-    def test_archived_without_branch_is_409(self):
-        sid, _ = self.write_archive("oldc")
-        resp, _ = self.post_json(f"/api/session/{sid}/diff")
-        self.assertEqual(resp.status, 409)
-
-    def test_host_git_failure_is_409(self):
-        sid, _ = self.write_archive("oldd", branch="agent/x", base=_BASE,
-                                    git_dir="/g/.git", workspace="/w",
-                                    branch_ingested="1" * 40)
-        with mock.patch.object(GIT, "_git", lambda *a: None):
-            resp, _ = self.post_json(f"/api/session/{sid}/diff")
-        self.assertEqual(resp.status, 409)
-
-    def test_diff_is_post_only(self):
-        self.branch_session()
-        resp, _ = self.request("/api/session/b1/diff")
-        self.assertEqual(resp.status, 404, "GET has no diff route")
-
     def test_diff_seam_builds_a_no_pager_git_argv(self):
         """The in-guest gits must never page: a pager blocks the exec against its
         timeout and draws its chrome on the guest console, which the session's
         output snapshot reads. Output must ride the captured exec channel alone."""
         for meta in ({"sandbox": "sg-b1", "branch": "agent/x", "base": _BASE},
                      {"sandbox": "sg-c1", "checkout": "HEAD", "base": _BASE}):
-            seen = {}
+            with self.subTest(meta["sandbox"]):
+                seen = {}
 
-            def fake_run(argv, **kwargs):
-                seen["argv"], seen["kwargs"] = argv, kwargs
-                return types.SimpleNamespace(
-                    returncode=0, stdout="SILKGATE_DIFF_SPLIT\n", stderr="")
+                def fake_run(argv, **kwargs):
+                    seen["argv"], seen["kwargs"] = argv, kwargs
+                    return types.SimpleNamespace(
+                        returncode=0, stdout="SILKGATE_DIFF_SPLIT\n", stderr="")
 
-            with mock.patch.object(VM, "_msb", lambda: "msb"), \
-                    mock.patch.object(MOD.subprocess, "run", fake_run):
-                UI._diff_in_guest(meta)
-            script = seen["argv"][seen["argv"].index("-c") + 1]
-            self.assertIn("git --no-pager status --porcelain", script)
-            self.assertIn('git --no-pager diff "$1"', script)
-            self.assertIn("GIT_PAGER=cat", script)
-            self.assertNotRegex(script, r"(?<!--no-pager )git (status|diff)",
-                                "every git in the seam must carry --no-pager")
-            self.assertEqual(seen["argv"][-1], meta["base"],
-                             "the base rides argv, never spliced into the script")
-            self.assertTrue(seen["kwargs"].get("capture_output"),
-                            "diff output is captured host-side, off the console")
+                with mock.patch.object(VM, "_msb", lambda: "msb"), \
+                        mock.patch.object(MOD.subprocess, "run", fake_run):
+                    UI._diff_in_guest(meta)
+                script = seen["argv"][seen["argv"].index("-c") + 1]
+                self.assertIn("git --no-pager status --porcelain", script)
+                self.assertIn('git --no-pager diff "$1"', script)
+                self.assertIn("GIT_PAGER=cat", script)
+                self.assertNotRegex(script, r"(?<!--no-pager )git (status|diff)",
+                                    "every git in the seam must carry --no-pager")
+                self.assertEqual(seen["argv"][-1], meta["base"],
+                                 "the base rides argv, never spliced into the script")
+                self.assertTrue(seen["kwargs"].get("capture_output"),
+                                "diff output is captured host-side, off the console")
 
 
 # -- /api/capture -------------------------------------------------------------------------
-
-def capture_event(**kw):
-    rec = {"ts": "2026-08-04T12:00:00+00:00", "kind": "turn_start", "id": "f1",
-           "session": "demo", "exec": "cafe1234", "model": "claude-fable-5"}
-    rec.update(kw)
-    return rec
-
 
 class UiCaptureTest(UiServerTest):
 
@@ -1129,106 +1184,44 @@ class UiCaptureTest(UiServerTest):
         self.events_file("capture-01.jsonl", capture_event(id="a"),
                          capture_event(id="b", session="other"))
         self.events_file("capture-02.jsonl", capture_event(id="c"))
-        _, got = self.get_json("/api/capture")
-        self.assertEqual([r["id"] for r in got["events"]], ["a", "b", "c"])
-        _, got = self.get_json("/api/capture?session=demo")
-        self.assertEqual([r["id"] for r in got["events"]], ["a", "c"])
-        _, got = self.get_json("/api/capture?limit=1")
-        self.assertEqual([r["id"] for r in got["events"]], ["c"])
-
-    def test_capture_ignores_the_audit_trail_and_vice_versa(self):
-        self.events_file("events-01.jsonl", event(id="audit1"))
-        self.events_file("capture-01.jsonl", capture_event(id="cap1"))
-        _, got = self.get_json("/api/capture")
-        self.assertEqual([r["id"] for r in got["events"]], ["cap1"])
-        _, got = self.get_json("/api/events")
-        self.assertEqual([r["id"] for r in got["events"]], ["audit1"])
-
-    def test_cursor_names_the_live_capture_file(self):
-        live = self.events_file("capture-live.jsonl", capture_event(id="a"))
-        self.proxy_meta(events=self.events_file("events-live.jsonl"),
-                        capture=str(live))
-        _, got = self.get_json("/api/capture")
-        self.assertEqual(got["cursor"], f"capture-live.jsonl:{live.stat().st_size}")
-
-    def test_cursor_is_null_without_a_proxy(self):
-        self.events_file("capture-01.jsonl", capture_event(id="a"))
-        _, got = self.get_json("/api/capture")
-        self.assertIsNone(got["cursor"])
-
-    def test_bad_limit_is_400(self):
-        for query in ("limit=many", "limit=0"):
-            resp, _ = self.request(f"/api/capture?{query}")
-            self.assertEqual(resp.status, 400, query)
-
-
-class UiCaptureStreamTest(UiStreamTest):
-    """The capture stream is the audit stream pointed at the other trail, so one
-    resume test and one follow test pin the parameterization; the shared semantics
-    are UiStreamTest's."""
-
-    def test_capture_records_arrive_as_frames(self):
-        live = self.events_file("capture-live.jsonl")
-        self.proxy_meta(capture=str(live))
-        s, _ = self.sse_open(cursor_param="capture-live.jsonl:0",
-                             endpoint="/api/capture/stream")
-        line = json.dumps(capture_event(id="a"))
-        with open(live, "a") as fh:
-            fh.write(line + "\n")
-        frame = f"id: capture-live.jsonl:{len(line) + 1}\ndata: {line}\n\n"
-        self.read_until(s, frame.encode())
-
-    def test_capture_stream_ignores_the_audit_file(self):
-        audit = self.events_file("events-live.jsonl")
-        live = self.events_file("capture-live.jsonl")
-        self.proxy_meta(events=str(audit), capture=str(live))
-        s, _ = self.sse_open(cursor_param="capture-live.jsonl:0",
-                             endpoint="/api/capture/stream")
-        with open(audit, "a") as fh:
-            fh.write(json.dumps(event(id="noise")) + "\n")
-        line = json.dumps(capture_event(id="signal"))
-        with open(live, "a") as fh:
-            fh.write(line + "\n")
-        data = self.read_until(s, line.encode())
-        self.assertNotIn(b"noise", data)
+        for query, want in (("", ["a", "b", "c"]),
+                            ("?session=demo", ["a", "c"]),
+                            ("?limit=1", ["c"])):
+            with self.subTest(query or "no query"):
+                _, got = self.get_json(f"/api/capture{query}")
+                self.assertEqual([r["id"] for r in got["events"]], want)
 
 
 # -- /api/search --------------------------------------------------------------------------
 
 class UiSearchTest(UiServerTest):
 
-    def fixture(self):
+    # (query, the hits as "source:id-or-event"). The fixture holds two audit records,
+    # one capture record, and one archived journal of session "olds".
+    QUERY_CASES = (
+        ("q=PYPI", ["audit:a", "journal:exec_start"]),        # case-folded, every source
+        ("q=fable", ["capture:c"]),
+        ("q=pypi&session=olds", ["journal:exec_start"]),      # a journal's session is its sid
+        ("q=evil&session=other", ["audit:b"]),
+        ("q=evil&session=demo", []),
+    )
+
+    def test_queries(self):
         self.events_file("events-01.jsonl",
                          event(id="a", host="pypi.org"),
                          event(id="b", host="evil.example", session="other"))
         self.events_file("capture-01.jsonl",
                          capture_event(id="c", model="claude-fable-5"))
-        sid, adir = self.write_archive("olds")
+        _, adir = self.write_archive("olds")
         SESSIONS._journal_into(adir, "exec_start", exec_id="cafe1234",
-                          argv=["claude", "-p", "fix pypi build"])
-        return sid
-
-    def test_substring_is_case_folded_across_sources(self):
-        self.fixture()
-        _, got = self.get_json("/api/search?q=PYPI")
-        self.assertEqual({r["source"] for r in got["results"]}, {"audit", "journal"})
-        self.assertFalse(got["truncated"])
-        _, got = self.get_json("/api/search?q=fable")
-        self.assertEqual([r["source"] for r in got["results"]], ["capture"])
-
-    def test_session_filter_reaches_journals_via_the_sid(self):
-        self.fixture()
-        _, got = self.get_json("/api/search?q=pypi&session=olds")
-        self.assertEqual([r["source"] for r in got["results"]], ["journal"])
-        _, got = self.get_json("/api/search?q=evil&session=other")
-        self.assertEqual([r["record"]["id"] for r in got["results"]], ["b"])
-        _, got = self.get_json("/api/search?q=evil&session=demo")
-        self.assertEqual(got["results"], [])
-
-    def test_short_queries_are_400(self):
-        for q in ("", "ab"):
-            resp, _ = self.request(f"/api/search?q={q}")
-            self.assertEqual(resp.status, 400, repr(q))
+                               argv=["claude", "-p", "fix pypi build"])
+        for query, want in self.QUERY_CASES:
+            with self.subTest(query):
+                _, got = self.get_json(f"/api/search?{query}")
+                hits = sorted(f"{r['source']}:{r['record'].get('id') or r['record']['event']}"
+                              for r in got["results"])
+                self.assertEqual(hits, want)
+                self.assertFalse(got["truncated"])
 
     def test_result_cap_early_exits_and_marks_truncation(self):
         self.events_file("events-01.jsonl",
@@ -1247,7 +1240,7 @@ class UiSearchTest(UiServerTest):
 
     def test_newest_file_wins_the_early_exit(self):
         older = self.events_file("events-01.jsonl", event(id="old", host="pypi.org"))
-        newer = self.events_file("events-02.jsonl", event(id="new", host="pypi.org"))
+        self.events_file("events-02.jsonl", event(id="new", host="pypi.org"))
         os.utime(older, (1, 1))
         _, got = self.get_json("/api/search?q=pypi&limit=1")
         self.assertEqual(got["results"][0]["record"]["id"], "new")
@@ -1257,9 +1250,12 @@ class UiSearchTest(UiServerTest):
 
 class UiControlTest(UiServerTest):
 
-    def post_json(self, path, headers=None):
-        resp, body = self.request(path, method="POST", headers=headers)
-        return resp, json.loads(body)
+    def states(self, name):
+        """The state /api/sessions and /api/session/<name> each report."""
+        _, listing = self.get_json("/api/sessions")
+        _, detail = self.get_json(f"/api/session/{name}")
+        return ({s["name"]: s["state"] for s in listing["sessions"]}[name],
+                detail["state"])
 
     def test_freeze_swaps_the_rules_and_resume_restores_them(self):
         sdir = self.write_session("s1", rules="pypi.org/** GET\n")
@@ -1268,13 +1264,18 @@ class UiControlTest(UiServerTest):
         self.assertEqual((sdir / "rules.txt").read_text(), "",
                          "an empty ruleset: deny-by-default does the rest")
         self.assertEqual((sdir / "rules.frozen").read_text(), "pypi.org/** GET\n")
+        self.assertEqual(self.states("s1"), ("frozen", "frozen"),
+                         "both views report the real state, not a stamp")
         resp, got = self.post_json("/api/session/s1/freeze")
         self.assertEqual(resp.status, 409)
         self.assertIn("already frozen", got["error"])
+        self.assertEqual((sdir / "rules.frozen").read_text(), "pypi.org/** GET\n",
+                         "a second freeze must not overwrite the preserved ruleset")
         resp, got = self.post_json("/api/session/s1/resume")
         self.assertEqual((resp.status, got), (200, {"ok": True}))
         self.assertEqual((sdir / "rules.txt").read_text(), "pypi.org/** GET\n")
         self.assertFalse((sdir / "rules.frozen").exists())
+        self.assertEqual(self.states("s1"), ("live", "live"))
         resp, got = self.post_json("/api/session/s1/resume")
         self.assertEqual(resp.status, 409)
         self.assertIn("not frozen", got["error"])
@@ -1283,7 +1284,7 @@ class UiControlTest(UiServerTest):
         self.assertEqual(events, ["frozen", "resumed"])
 
     def test_down_drives_the_shared_teardown_path(self):
-        sdir = self.write_session("s2")
+        self.write_session("s2")
         seen = {}
 
         def fake_down(meta):
@@ -1334,9 +1335,12 @@ class UiControlTest(UiServerTest):
 
     def test_kill_validates_the_exec_id_first(self):
         self.write_session("k2")
+        reached = self.stub_guest_seams()
         for bad in ("xyz", "..", "CAFE1234", "cafe12345", "cafe123"):
-            resp, _ = self.post_json(f"/api/session/k2/exec/{bad}/kill")
-            self.assertEqual(resp.status, 400, bad)
+            with self.subTest(bad):
+                resp, _ = self.post_json(f"/api/session/k2/exec/{bad}/kill")
+                self.assertEqual(resp.status, 400)
+        self.assertEqual(reached, [])
 
     def test_kill_without_a_pidfile_is_409(self):
         self.write_session("k3")
@@ -1348,25 +1352,12 @@ class UiControlTest(UiServerTest):
 
     def test_control_refuses_archived_sessions(self):
         sid, _ = self.write_archive("olda")
-        for action in ("freeze", "resume", "down"):
-            resp, _ = self.post_json(f"/api/session/{sid}/{action}")
-            self.assertEqual(resp.status, 409, action)
-        resp, _ = self.post_json(f"/api/session/{sid}/exec/cafe1234/kill")
-        self.assertEqual(resp.status, 409)
-
-    def test_control_refuses_unknown_sessions(self):
-        for action in ("freeze", "resume", "down", "diff"):
-            resp, _ = self.post_json(f"/api/session/nosuch/{action}")
-            self.assertEqual(resp.status, 404, action)
-
-    def test_every_control_route_refuses_cross_origin(self):
-        self.write_session("s9")
-        evil = {"Origin": "https://evil.example"}
-        for path in ("/api/session/s9/freeze", "/api/session/s9/resume",
-                     "/api/session/s9/down", "/api/session/s9/diff",
-                     "/api/session/s9/exec/cafe1234/kill"):
-            resp, _ = self.post_json(path, headers=evil)
-            self.assertEqual(resp.status, 403, path)
+        reached = self.stub_guest_seams()
+        for route in ("freeze", "resume", "down", "exec/cafe1234/kill"):
+            with self.subTest(route):
+                resp, _ = self.post_json(f"/api/session/{sid}/{route}")
+                self.assertEqual(resp.status, 409)
+        self.assertEqual(reached, [])
 
 
 # -- the shipped assets ---------------------------------------------------------------
