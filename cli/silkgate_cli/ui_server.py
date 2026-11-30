@@ -601,8 +601,10 @@ def _ui_server(port):
             """Whether this request came from this host's browser, pointed at this server.
 
             Host must be loopback, which a DNS-rebound page fails. A present Origin must be
-            loopback too, and browsers always send it on cross-origin POSTs. That guards
-            every endpoint that runs `msb exec` or tears a session down."""
+            this server itself: http, loopback, and this port, so a page another local
+            server serves is foreign too. Browsers always send Origin on cross-origin
+            POSTs. That guards every endpoint that runs `msb exec` or tears a session
+            down."""
             loopback = ("127.0.0.1", "localhost", "::1")
             try:
                 host = urllib.parse.urlsplit("//" + (self.headers.get("Host") or ""))
@@ -615,9 +617,11 @@ def _ui_server(port):
                 return True
             try:
                 parts = urllib.parse.urlsplit(origin)
+                port = parts.port
             except ValueError:
                 return False
-            return parts.scheme in ("http", "https") and parts.hostname in loopback
+            return (parts.scheme == "http" and parts.hostname in loopback
+                    and port == self.server.server_address[1])
 
         def do_GET(self):
             url = urllib.parse.urlsplit(self.path)

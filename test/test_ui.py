@@ -723,6 +723,10 @@ class UiGuardTest(UiServerTest):
         ("an origin with loopback as userinfo", {"Origin": "http://localhost@evil.example"}),
         ("a loopback origin on a non-web scheme", {"Origin": "ftp://127.0.0.1"}),
         ("a file origin", {"Origin": "file://"}),
+        ("a loopback origin on another port", {"Origin": "http://127.0.0.1:3000"}),
+        ("a loopback origin on the default port", {"Origin": "http://localhost"}),
+        ("a loopback https origin on this port", {"Origin": "https://127.0.0.1:{port}"}),
+        ("a loopback origin with a bad port", {"Origin": "http://127.0.0.1:x"}),
         ("a rebound host", {"Host": "evil.example"}),
         ("a rebound host with a port", {"Host": "evil.example:8642"}),
         ("a private address host", {"Host": "10.1.2.3:80"}),
@@ -747,9 +751,14 @@ class UiGuardTest(UiServerTest):
         ("localhost with a port", {"Host": "localhost:1"}),
         ("127.0.0.1 without a port", {"Host": "127.0.0.1"}),
         ("bracketed ::1", {"Host": "[::1]:8642"}),
-        ("a loopback origin", {"Origin": "http://127.0.0.1:8642"}),
-        ("a localhost https origin", {"Origin": "https://localhost"}),
+        ("this server as 127.0.0.1", {"Origin": "http://127.0.0.1:{port}"}),
+        ("this server as localhost", {"Origin": "http://localhost:{port}"}),
+        ("this server as [::1]", {"Origin": "http://[::1]:{port}"}),
     )
+
+    def headers(self, headers):
+        """The row's headers, with {port} filled in as this test server's port."""
+        return {k: v.format(port=self.port) for k, v in headers.items()}
 
     def test_foreign_requests_are_refused_on_every_route(self):
         sdir = self.write_session("s9", rules="pypi.org/** GET\n", **_BRANCH_META)
@@ -757,7 +766,8 @@ class UiGuardTest(UiServerTest):
         for label, headers in self.FOREIGN:
             for method, path in self.ROUTES:
                 with self.subTest(label, route=f"{method} {path}"):
-                    resp, body = self.request(path, method=method, headers=headers)
+                    resp, body = self.request(path, method=method,
+                                              headers=self.headers(headers))
                     self.assertEqual(resp.status, 403)
                     self.assertEqual(json.loads(body), {"error": "forbidden"})
         self.assertEqual(reached, [], "a refused request reached a guest seam")
@@ -767,7 +777,7 @@ class UiGuardTest(UiServerTest):
     def test_loopback_requests_pass(self):
         for label, headers in self.LOOPBACK:
             with self.subTest(label):
-                resp, _ = self.request("/api/sessions", headers=headers)
+                resp, _ = self.request("/api/sessions", headers=self.headers(headers))
                 self.assertEqual(resp.status, 200)
 
 

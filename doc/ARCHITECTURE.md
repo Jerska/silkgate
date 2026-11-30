@@ -139,8 +139,9 @@ sent it. The proxy maps the port to that session's ruleset and fails closed on a
 - It must never bind beyond loopback. For remote use, tunnel over SSH. A future `--bind`
   needs token auth first.
 - It refuses what a hostile web page could send through your browser: the `Host` header
-  must be loopback, a present `Origin` must be too, and every control action (freeze,
-  resume, down, kill, diff) is POST-only.
+  must be loopback, a present `Origin` must be the ui itself (`http`, loopback, its port),
+  and every control action (freeze, resume, down, kill, diff) is POST-only. A page that
+  another local server serves, for example on `localhost:3000`, is foreign.
 
 Pinned by: `test/test_ui.py`.
 
