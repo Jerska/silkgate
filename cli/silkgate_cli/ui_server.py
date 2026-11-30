@@ -11,6 +11,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import rule_engine
+
 from . import commands, console, git, lifecycle, logs, mitm, paths, sessions, vm
 
 
@@ -198,6 +200,37 @@ class _EventsTailer:
 # one per process, not one per request thread.
 
 UI_BRIEF_MAX_BYTES = 256 << 10   # /api/session serves at most this much brief text
+
+# What stands in for a secret in anything the ui serves. Meta, the journal, the events and
+# capture trails, guest output, and search hits all reach the browser as they are, so a
+# value that leaked into any of them is masked at the write.
+REDACTED = "<redacted>"
+_REDACT_MIN = 8                  # a shorter piece masks too much: "Bearer" or "token"
+
+
+def _secret_pieces():
+    """Every form of a host egress secret the ui must not serve, longest first: each
+    SILKGATE_EGRESS_SECRET_* value, its credential after a scheme such as "Bearer", and
+    both as they read inside a JSON string. Secrets set with `silkgate secret set` live
+    only in the proxy, so the ui can't know them."""
+    pieces = set()
+    for name, raw in os.environ.items():
+        parsed = (rule_engine._parse_secret(raw)
+                  if name.startswith("SILKGATE_EGRESS_SECRET_") else None)
+        if not parsed:
+            continue
+        value = parsed[1]
+        for piece in (value, value.rsplit(" ", 1)[-1]):
+            if len(piece) >= _REDACT_MIN:
+                pieces |= {piece, json.dumps(piece)[1:-1]}
+    return sorted(pieces, key=len, reverse=True)
+
+
+def _redact(text):
+    """`text` with every host egress secret replaced by REDACTED."""
+    for piece in _secret_pieces():
+        text = text.replace(piece, REDACTED)
+    return text
 UI_ARCHIVED_LIMIT = 50           # newest archived metas /api/sessions carries
 UI_OUTPUT_TAIL = 200             # /api/session/<ident>/output default tail
 UI_OUTPUT_TAIL_MAX = 2000
@@ -605,7 +638,7 @@ def _ui_server(port):
                 self.wfile.write(body)
 
         def _json(self, obj, code=200):
-            self._reply(code, "application/json", json.dumps(obj).encode())
+            self._reply(code, "application/json", _redact(json.dumps(obj)).encode())
 
         def _guarded(self):
             """Whether this request came from this host's browser, pointed at this server.
@@ -933,7 +966,7 @@ def _ui_server(port):
                             frame = f"id: {cursor}\nevent: reset\ndata: {{}}\n\n"
                         else:
                             frame = f"id: {cursor}\ndata: {payload}\n\n"
-                        self.wfile.write(frame.encode())
+                        self.wfile.write(_redact(frame).encode())
                         self.wfile.flush()
                         beat = time.monotonic()
                     if time.monotonic() - beat >= UI_STREAM_HEARTBEAT:

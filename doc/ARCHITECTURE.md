@@ -142,6 +142,9 @@ sent it. The proxy maps the port to that session's ruleset and fails closed on a
   must be loopback, a present `Origin` must be the ui itself (`http`, loopback, its port),
   and every control action (freeze, resume, down, kill, diff) is POST-only. A page that
   another local server serves, for example on `localhost:3000`, is foreign.
+- It serves every host egress secret (each `SILKGATE_EGRESS_SECRET_*` value) as
+  `<redacted>`, wherever one leaked: meta, the journal, the trails, guest output, search.
+  A secret set with `silkgate secret set` lives only in the proxy, so the ui can't mask it.
 
 Pinned by: `test/test_ui.py`.
 

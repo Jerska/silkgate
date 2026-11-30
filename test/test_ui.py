@@ -91,6 +91,15 @@ def capture_event(**kw):
     return rec
 
 
+# Host egress secrets, and one text that leaks both. ODD carries a quote and a backslash,
+# so inside a JSON body it reads escaped.
+TOKEN = "sk-ant-oat01-TESTTOKEN-0123"
+ODD = 'abc"def\\ghi-0123'
+HOST_SECRETS = {"SILKGATE_EGRESS_SECRET_ANTHROPIC": f"Authorization: Bearer {TOKEN}",
+                "SILKGATE_EGRESS_SECRET_ODD": f"x-api-key: {ODD}"}
+LEAK = f"leaked {TOKEN} and {ODD}"
+
+
 # The two trails share a layout. (proxy.json key and file prefix, the other trail's,
 # the history endpoint, the stream endpoint, one record).
 TRAILS = (("events", "capture", "/api/events", "/api/stream", event),
@@ -675,6 +684,16 @@ class UiStreamTest(UiServerTest):
                 self.assertNotIn(b"noise", data)
                 self.assertNotIn(b"event: reset", data,
                                  "a cursor for the live file resumes, it does not reset")
+
+    def test_frames_mask_host_secrets(self):
+        self.enterContext(mock.patch.dict(os.environ, HOST_SECRETS))
+        live = self.events_file("events-live.jsonl", event(id="leak", path="/" + LEAK))
+        self.proxy_meta(events=live)
+        s, body = self.sse_open(cursor_header="events-live.jsonl:0")
+        data = self.read_until(s, b'"id": "leak"', got=body)
+        for form in (TOKEN, ODD, json.dumps(ODD)[1:-1]):
+            self.assertNotIn(form.encode(), data)
+        self.assertIn(b"<redacted>", data)
 
     def test_heartbeats_flow_while_no_proxy_runs(self):
         s, _ = self.sse_open()                       # no proxy.json at all
@@ -1276,6 +1295,40 @@ class UiSearchTest(UiServerTest):
 
 
 # -- the control plane ----------------------------------------------------------------
+
+class UiRedactionTest(UiServerTest):
+    """A host egress secret that leaked into anything the ui serves reads as <redacted>:
+    meta, the journal, both trails, guest output, and search hits."""
+
+    # (label, endpoint). Every endpoint serves the LEAK planted in setUp.
+    ENDPOINTS = (
+        ("the session list", "/api/sessions"),
+        ("the session detail: meta and journal", "/api/session/s1"),
+        ("the audit trail", "/api/events"),
+        ("the capture trail", "/api/capture"),
+        ("guest output", "/api/session/s1/output"),
+        ("search hits", "/api/search?q=leaked"),
+    )
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.dict(os.environ, HOST_SECRETS))
+        sdir = self.write_session("s1", note=LEAK)
+        SESSIONS._journal_into(sdir, "exec_start", exec_id="cafe1234",
+                               argv=["claude", "-p", LEAK])
+        self.events_file("events-01.jsonl", event(path="/" + LEAK))
+        self.events_file("capture-01.jsonl", capture_event(model=LEAK))
+        self.enterContext(mock.patch.object(VM, "_run_msb_logs", lambda *a, **kw: ([LEAK], None)))
+
+    def test_every_endpoint_masks_host_secrets(self):
+        for label, path in self.ENDPOINTS:
+            with self.subTest(label):
+                resp, body = self.request(path)
+                self.assertEqual(resp.status, 200)
+                for form in (TOKEN, ODD, json.dumps(ODD)[1:-1]):
+                    self.assertNotIn(form.encode(), body)
+                self.assertIn(b"<redacted>", body)
+
 
 class UiControlTest(UiServerTest):
 
