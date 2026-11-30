@@ -1114,11 +1114,14 @@ op = argv[0] if argv else ""
 if op == "list":
     print("NAME  IMAGE  STATUS")
 elif op == "create":
-    guests[argv[argv.index("--name") + 1]] = {
+    name = argv[argv.index("--name") + 1]
+    guests[name] = {
         "egress": argv[argv.index("--net-default-egress") + 1],
         "mounts": [argv[i + 1] for i, a in enumerate(argv) if a == "-v"],
         "env": [argv[i + 1] for i, a in enumerate(argv) if a == "-e"]}
     json.dump(guests, open(state, "w"))
+    if name == os.environ.get("MSB_FAIL_CREATE"):
+        sys.exit(1)                     # a create that failed after registering the name
 elif op == "exec":
     # The fake guest is this host: run the command it was handed, with the mounts resolved back
     # to where they came from and the sandbox's egress default in the environment — so a stub
@@ -1440,6 +1443,48 @@ class VerifyWiring(unittest.TestCase):
         self.assertIn("established no leak", said)
         self.assertIn("draws no conclusion", said)
         self.assertNotIn("containment holds", said)
+
+    # (label, the line the guest leaves out, the refusal). A guest that skips its own
+    # verdict proves nothing, whatever else it printed.
+    MISSING_VERDICTS = (
+        ("no RESULT line", "RESULT:", "no RESULT line"),
+        ("no CHECKS line", "CHECKS:", "no CHECKS line"),
+    )
+
+    def test_a_guest_that_reports_no_verdict_is_refused(self):
+        self.aim_probes_at(self.dead_port())
+        script = self.tmp / "repo" / "test" / "verify_guest.sh"
+        for label, prefix, refusal in self.MISSING_VERDICTS:
+            with self.subTest(label):
+                script.write_text("\n".join(
+                    ln for ln in _stub_checks_script().splitlines()
+                    if not ln.startswith(f'echo "{prefix}')) + "\n")
+                said, refused = self.verify()
+                self.assertTrue(refused, said)
+                self.assertIn(refusal, said)
+                self.assertNotIn("containment holds", said)
+                self.assertEqual(json.loads((self.tmp / "msb.state").read_text()), {},
+                                 "the verify guest outlived the refusal")
+
+    # (label, cmd_verify's arguments, the guest whose create fails).
+    FAILED_CREATES = (
+        ("the verify guest", {}, "main"),
+        ("the negative control's leaky guest", {"negative_control": True}, "leaky"),
+    )
+
+    def test_a_failed_create_refuses_and_removes_the_name(self):
+        self.aim_probes_at(self.dead_port())
+        for label, kwargs, which in self.FAILED_CREATES:
+            with self.subTest(label):
+                name = vf._verify_guest_name(which)
+                with mock.patch.dict(os.environ, {"MSB_FAIL_CREATE": name}):
+                    said, refused = self.verify(**kwargs)
+                self.assertTrue(refused, said)
+                self.assertIn(f"msb create failed for verify guest {name}", said)
+                self.assertNotIn("containment holds", said)
+                self.assertIn(f"rm {name}", self.log.read_text())
+                self.assertEqual(json.loads((self.tmp / "msb.state").read_text()), {},
+                                 "a guest outlived the failed create")
 
     def test_no_port_scans_past_a_held_floor_and_the_run_completes(self):
         # The whole point of the default: a shared proxy holds the floor, verify with no

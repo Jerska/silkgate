@@ -986,9 +986,8 @@ def cmd_verify(args):
             console.die("no RESULT line — the guest never ran verify_guest.sh "
                         "(msb server started?)")
         if checks is None:
-            console.die("no CHECKS line — the guest did not report which checks ran, so nothing "
-                        "is "
-                        "proven")
+            console.die("no CHECKS line — the guest did not report which checks ran, so "
+                        "nothing is proven")
         passed, failed = result
         ran, skipped, unavailable = checks
         bad = _verify_shortfall(passed, failed, ran, skipped, unavailable, full=args.full)
