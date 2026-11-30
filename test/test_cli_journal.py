@@ -93,6 +93,34 @@ class JournalCase(unittest.TestCase):
 
 # -- the journal helper ---------------------------------------------------------
 
+ARGV_LIMIT = ss._JOURNAL_ARGV_LIMIT
+
+# label, argv handed to _journal, argv the record holds. One record stays a few KiB however
+# large the prompt, because the archive inherits the journal whole.
+ARGV_CASES = [
+    ("under the cap", ["claude", "-p", "q" * 100], ["claude", "-p", "q" * 100]),
+    ("exactly the cap", ["claude", "q" * (ARGV_LIMIT - 6)],
+     ["claude", "q" * (ARGV_LIMIT - 6)]),
+    ("one prompt over the cap: whole leading elements, the prompt's head, a mark",
+     ["claude", "-p", "p" * (3 * ARGV_LIMIT)],
+     ["claude", "-p", "p" * (ARGV_LIMIT - 8) + "..."]),
+    ("elements past the cut are dropped, the mark says more followed",
+     ["a" * ARGV_LIMIT, "never-recorded", "nor-this"], ["a" * ARGV_LIMIT, "..."]),
+]
+
+# label, journal.jsonl bytes (None: no file), the events read back. A crash can tear an
+# append mid-line, and one bad line must not hide the history around it.
+JOURNAL_FILES = [
+    ("missing file", None, []),
+    ("empty file", b"", []),
+    ("torn, binary, and non-object lines are skipped",
+     (json.dumps({"ts": "t", "event": "created"}) + "\n" + '{"ts": "torn' + "\n"
+      + "\xff\xfe garbage\n" + "[1, 2]\n" + "\n"
+      + json.dumps({"ts": "t", "event": "down"}) + "\n").encode("utf-8", "replace"),
+     ["created", "down"]),
+]
+
+
 class TestJournal(JournalCase):
 
     def test_appends_parseable_lines(self):
@@ -124,54 +152,44 @@ class TestJournal(JournalCase):
         self.assertIn("warning", err.getvalue())
         self.assertIn("could not journal", err.getvalue())
 
-    def test_read_journal_skips_garbage(self):
-        self.write_session("j3")
-        path = ss.session_dir("j3") / "journal.jsonl"
-        good1 = json.dumps({"ts": "t", "event": "created"})
-        good2 = json.dumps({"ts": "t", "event": "down"})
-        path.write_bytes((good1 + "\n" + '{"ts": "torn' + "\n" + "\xff\xfe garbage\n"
-                          + "[1, 2]\n" + "\n" + good2 + "\n").encode("utf-8", "replace"))
-        self.assertEqual(self.journal_events(path), ["created", "down"])
+    def test_read_journal_keeps_only_whole_records(self):
+        for label, data, events in JOURNAL_FILES:
+            with self.subTest(label):
+                path = self.tmp / "journal.jsonl"
+                path.unlink(missing_ok=True)
+                if data is not None:
+                    path.write_bytes(data)
+                self.assertEqual(self.journal_events(path), events)
 
-    def test_read_journal_missing_file_is_empty(self):
-        self.assertEqual(ss._read_journal(self.tmp / "absent.jsonl"), [])
-
-    def test_argv_is_capped_per_record(self):
-        """argv holds the operator's whole prompt and was the journal's one unbounded
-        field — the archive inherits the journal whole, so one record must stay a few
-        KiB however large the prompt."""
-        self.write_session("j4")
-        prompt = "p" * (ss._JOURNAL_ARGV_LIMIT * 3)
-        ss._journal("j4", "exec_start", exec_id="cafe1234",
-                    argv=["claude", "-p", prompt], tty=False, env_names=[], via="exec")
-        rec = ss._read_journal(ss.session_dir("j4") / "journal.jsonl")[0]
-        recorded = sum(len(a) for a in rec["argv"])
-        self.assertLessEqual(recorded, ss._JOURNAL_ARGV_LIMIT + len("..."))
-        self.assertEqual(rec["argv"][:2], ["claude", "-p"],
-                         "whole leading elements survive")
-        self.assertTrue(rec["argv"][-1].endswith("..."),
-                        "the cut element carries the truncation mark")
-        self.assertTrue(rec["argv"][-1].startswith("ppp"),
-                        "the prompt's head is what stays readable")
-
-    def test_argv_at_or_under_the_cap_is_recorded_whole(self):
-        self.write_session("j5")
-        argv = ["claude", "-p", "q" * 100]
-        ss._journal("j5", "exec_start", exec_id="cafe1234", argv=argv)
-        rec = ss._read_journal(ss.session_dir("j5") / "journal.jsonl")[0]
-        self.assertEqual(rec["argv"], argv)
-
-    def test_argv_elements_past_the_cut_are_dropped(self):
-        self.write_session("j6")
-        argv = ["a" * ss._JOURNAL_ARGV_LIMIT, "never-recorded", "nor-this"]
-        ss._journal("j6", "exec_start", exec_id="cafe1234", argv=argv)
-        rec = ss._read_journal(ss.session_dir("j6") / "journal.jsonl")[0]
-        self.assertEqual(rec["argv"], [argv[0], "..."],
-                         "the first element spends the whole budget; the mark says "
-                         "more followed")
+    def test_argv_is_clipped_per_record(self):
+        for i, (label, argv, recorded) in enumerate(ARGV_CASES):
+            with self.subTest(label):
+                self.write_session(f"argv{i}")
+                ss._journal(f"argv{i}", "exec_start", exec_id="cafe1234", argv=argv)
+                path = ss.session_dir(f"argv{i}") / "journal.jsonl"
+                self.assertEqual(ss._read_journal(path)[0]["argv"], recorded)
 
 
 # -- session ids ------------------------------------------------------------------
+
+STAMP = "20250101T000000Z"
+
+# label, sid, whether _SID_RE accepts it. A sid becomes a path component of the archive,
+# so anything that could name another directory is refused.
+SIDS = [
+    ("minted shape", f"{STAMP}-abc-123-abcdef", True),
+    ("32-char name", f"{STAMP}-{'a' * 32}-abcdef", True),
+    ("empty", "", False),
+    ("traversal", "../etc", False),
+    ("suffix not hex", f"{STAMP}-x-zzzzzz", False),
+    ("suffix uppercase hex", f"{STAMP}-x-ABCDEF", False),
+    ("empty name", f"{STAMP}--abcdef", False),
+    ("path component in the name", f"{STAMP}-a/b-abcdef", False),
+    ("stamp not first", f"x-{STAMP}-abcdef", False),
+    ("33-char name", f"{STAMP}-{'a' * 33}-abcdef", False),
+    ("no stamp at all", "a" * 40, False),
+]
+
 
 class TestSid(JournalCase):
 
@@ -183,22 +201,37 @@ class TestSid(JournalCase):
     def test_sids_are_unique(self):
         self.assertNotEqual(ss._new_sid("x"), ss._new_sid("x"))
 
-    def test_sid_re_refuses_what_is_not_a_sid(self):
-        for bad in ("", "../etc", "20250101T000000Z-x-zzzzzz",     # not hex
-                    "20250101T000000Z--abcdef",                    # empty name
-                    "20250101T000000Z-a/b-abcdef",                 # path component
-                    "x-20250101T000000Z-abcdef",
-                    "20250101T000000Z-" + "a" * 33 + "-abcdef"):   # name over 32
-            self.assertIsNone(ss._SID_RE.fullmatch(bad), bad)
+    def test_sid_re(self):
+        for label, sid, valid in SIDS:
+            with self.subTest(label, sid=sid):
+                self.assertEqual(bool(ss._SID_RE.fullmatch(sid)), valid)
 
 
-# -- archived-meta reads -----------------------------------------------------------
+# -- meta reads: live and archived ----------------------------------------------------
 
-class TestArchivedMetaReads(JournalCase):
-    """read_archived_meta holds the archive to read_meta's bar: the UI's diff puts
-    archived meta fields into git argv, so a planted one is refused, never used."""
+# label, planted meta fields, the stderr needle naming the refused field. Meta fields reach
+# msb argv, git argv (the UI's diff reads archived metas too), an rmtree decision, and the
+# archive rename, so a planted value is refused, never used.
+PLANTED = [
+    ("sandbox read as an msb flag", {"sandbox": "--net-rule=allow@x"}, "names sandbox"),
+    ("branch read as a git option", {"branch": "-evil", "base": "0" * 40}, "names branch"),
+    ("checkout with a base that is not a sha", {"checkout": "HEAD", "base": "not-a-sha"},
+     "names base"),
+    ("relative git_dir", {"git_dir": "relative/.git"}, "invalid git_dir"),
+    ("git_dir with a newline", {"git_dir": "/has\nnewline/.git"}, "invalid git_dir"),
+    ("git_dir with an escape", {"git_dir": "/has\x1b[31mcolor/.git"}, "invalid git_dir"),
+    ("relative workspace", {"workspace": "../../etc"}, "invalid workspace"),
+    ("sid escaping the archive", {"sid": "../../../../tmp/silkgate-escape"}, "names sid"),
+    ("absolute sid", {"sid": "/tmp/silkgate-escape"}, "names sid"),
+    ("sid with a path component", {"sid": f"{STAMP}-a/b-abcdef"}, "names sid"),
+]
 
-    SID = "20250101T000000Z-aaa111-abcdef"
+
+class TestMetaReads(JournalCase):
+    """read_archived_meta holds the archive to read_meta's bar: both go through one field
+    check, and each refuses a planted meta rather than return it."""
+
+    SID = f"{STAMP}-aaa111-abcdef"
 
     def plant_archive(self, sid, meta):
         adir = pt.ARCHIVE_DIR / sid
@@ -209,55 +242,34 @@ class TestArchivedMetaReads(JournalCase):
         return {"name": "aaa111", "sandbox": "sg-aaa111", "sid": self.SID, **extra}
 
     def test_bad_sid_is_refused_before_it_reads_anything(self):
-        for bad in ("../aaa", "", "a" * 40, "20250101T000000Z-x-ZZZZZZ"):
-            self.refuses("invalid archive sid", ss.read_archived_meta, bad)
+        for label, sid, valid in SIDS:
+            if not valid:
+                with self.subTest(label, sid=sid):
+                    self.refuses("invalid archive sid", ss.read_archived_meta, sid)
 
     def test_absent_archive_is_none(self):
         self.assertIsNone(ss.read_archived_meta(self.SID))
 
-    def test_meta_must_agree_with_its_directory(self):
-        self.plant_archive(self.SID, self.meta(sid="20250101T000000Z-bbb222-abcdef"))
+    def test_archived_meta_must_agree_with_its_directory(self):
+        self.plant_archive(self.SID, self.meta(sid=f"{STAMP}-bbb222-abcdef"))
         self.refuses("refusing it", ss.read_archived_meta, self.SID)
 
-    def test_planted_sandbox_is_refused(self):
-        self.plant_archive(self.SID, self.meta(sandbox="--net-rule=allow@x"))
-        self.refuses("refusing it", ss.read_archived_meta, self.SID)
-
-    def test_planted_branch_is_refused(self):
-        self.plant_archive(self.SID, self.meta(branch="-evil", base="0" * 40))
-        self.refuses("refusing it", ss.read_archived_meta, self.SID)
-
-    def test_checkout_meta_needs_a_clean_base(self):
-        self.plant_archive(self.SID, self.meta(checkout="HEAD", base="not-a-sha"))
-        self.refuses("refusing it", ss.read_archived_meta, self.SID)
-
-    def test_git_dir_must_be_a_clean_absolute_path(self):
-        for bad in ("relative/.git", "/has\nnewline/.git", "/has\x1b[31mcolor/.git"):
-            self.plant_archive(self.SID, self.meta(git_dir=bad))
-            self.refuses("refusing it", ss.read_archived_meta, self.SID)
-
-    def test_workspace_must_be_a_clean_absolute_path(self):
-        self.plant_archive(self.SID, self.meta(workspace="../../etc"))
-        self.refuses("refusing it", ss.read_archived_meta, self.SID)
+    def test_planted_field_is_refused_on_both_reads(self):
+        for i, (label, extra, needle) in enumerate(PLANTED):
+            with self.subTest(label, read="archived"):
+                self.plant_archive(self.SID, self.meta(**extra))
+                err = self.refuses(needle, ss.read_archived_meta, self.SID)
+                self.assertIn("refusing it", err)
+            with self.subTest(label, read="live"):
+                self.write_session(f"live{i}", **extra)
+                err = self.refuses(needle, ss.read_meta, f"live{i}")
+                self.assertIn("refusing it", err)
 
     def test_wellformed_meta_is_returned(self):
         meta = self.meta(checkout="v1", base="0" * 40, git_dir="/repo/.git",
                          workspace="/repo/.silkgate/sandboxes/aaa111", ended="t")
         self.plant_archive(self.SID, meta)
         self.assertEqual(ss.read_archived_meta(self.SID), meta)
-
-    def test_new_checks_hold_for_live_reads_too(self):
-        self.write_session("live1", git_dir="not/absolute")
-        self.refuses("refusing it", ss.read_meta, "live1")
-
-    def test_planted_sid_fails_the_field_check(self):
-        for bad in ("../../../../tmp/silkgate-escape", "/tmp/silkgate-escape",
-                    "20250101T000000Z-a/b-abcdef"):
-            self.assertIn("sid", ss._check_meta_fields(self.meta(sid=bad)) or "", bad)
-
-    def test_planted_sid_is_refused_on_a_live_read(self):
-        self.write_session("live2", sid="../../../../tmp/silkgate-escape")
-        self.refuses("refusing it", ss.read_meta, "live2")
 
     def test_list_archived_metas_is_chronological_and_skips_foreign_dirs(self):
         older = "20240101T000000Z-old-abcdef"
@@ -269,6 +281,18 @@ class TestArchivedMetaReads(JournalCase):
 
 
 # -- teardown: the archive lands complete -------------------------------------------
+
+# label, SILKGATE_SNAPSHOT_TAIL_LINES (None: unset), the tail_n msb is asked for. A value
+# that does not parse as a positive integer keeps the default.
+TAIL_KNOB = [
+    ("unset", None, lc._SNAPSHOT_TAIL_LINES),
+    ("positive integer", "123", 123),
+    ("not a number", "junk", lc._SNAPSHOT_TAIL_LINES),
+    ("zero", "0", lc._SNAPSHOT_TAIL_LINES),
+    ("negative", "-5", lc._SNAPSHOT_TAIL_LINES),
+    ("not an integer", "1.5", lc._SNAPSHOT_TAIL_LINES),
+]
+
 
 class TestTeardownArchive(JournalCase):
 
@@ -354,21 +378,12 @@ class TestTeardownArchive(JournalCase):
                         "enforcement stays fail-closed: no removal, no archive")
         self.assertEqual(list(pt.ARCHIVE_DIR.iterdir()), [])
 
-    def test_snapshot_is_bounded(self):
-        sid = ss._new_sid("t7")
-        meta = self.write_session("t7", sid=sid)
-        big = ["x" * 1000] * 2000                        # ~2 MiB of guest chatter
-        self.teardown(meta, logs=(big, None))
-        size = (pt.ARCHIVE_DIR / sid / "output.log").stat().st_size
-        self.assertLessEqual(size, lc._SNAPSHOT_MAX_BYTES)
-
     def test_snapshot_byte_knob_slices_before_the_write_keeping_the_tail(self):
         sid = ss._new_sid("t8")
         meta = self.write_session("t8", sid=sid)
         lines = [f"line {i:04d} " + "x" * 90 for i in range(200)]   # ~20 KiB
-        os.environ["SILKGATE_SNAPSHOT_MAX_BYTES"] = "1024"
-        self.addCleanup(os.environ.pop, "SILKGATE_SNAPSHOT_MAX_BYTES", None)
-        self.teardown(meta, logs=(lines, None))
+        with mock.patch.dict(os.environ, {"SILKGATE_SNAPSHOT_MAX_BYTES": "1024"}):
+            self.teardown(meta, logs=(lines, None))
         data = (pt.ARCHIVE_DIR / sid / "output.log").read_bytes()
         self.assertLessEqual(len(data), 1024)
         self.assertTrue(data.endswith((lines[-1] + "\n").encode()),
@@ -376,46 +391,54 @@ class TestTeardownArchive(JournalCase):
         self.assertNotIn(lines[0].encode(), data)
 
     def test_snapshot_tail_lines_knob_reaches_msb(self):
-        seen = []
+        for label, value, tail_n in TAIL_KNOB:
+            with self.subTest(label, value=value), mock.patch.dict(os.environ):
+                os.environ.pop("SILKGATE_SNAPSHOT_TAIL_LINES", None)
+                if value is not None:
+                    os.environ["SILKGATE_SNAPSHOT_TAIL_LINES"] = value
+                seen = []
 
-        def spy_logs(sandbox, tail_n=None, since=None):
-            seen.append(tail_n)
-            return [], None
+                def spy_logs(sandbox, tail_n=None, since=None):
+                    seen.append(tail_n)
+                    return [], None
 
-        with mock.patch.object(vm, "_run_msb_logs", spy_logs):
-            lc._snapshot_output("sg-t9", self.tmp)
-            os.environ["SILKGATE_SNAPSHOT_TAIL_LINES"] = "123"
-            self.addCleanup(os.environ.pop, "SILKGATE_SNAPSHOT_TAIL_LINES", None)
-            lc._snapshot_output("sg-t9", self.tmp)
-        self.assertEqual(seen, [lc._SNAPSHOT_TAIL_LINES, 123])
-
-    def test_snapshot_knob_that_does_not_parse_positive_keeps_the_default(self):
-        for bad in ("junk", "0", "-5", "1.5"):
-            os.environ["SILKGATE_SNAPSHOT_TAIL_LINES"] = bad
-            self.addCleanup(os.environ.pop, "SILKGATE_SNAPSHOT_TAIL_LINES", None)
-            self.assertEqual(lc._snapshot_cap("SILKGATE_SNAPSHOT_TAIL_LINES",
-                                              lc._SNAPSHOT_TAIL_LINES),
-                             lc._SNAPSHOT_TAIL_LINES, bad)
+                with mock.patch.object(vm, "_run_msb_logs", spy_logs):
+                    lc._snapshot_output("sg-t9", self.tmp)
+                self.assertEqual(seen, [tail_n])
 
     def test_planted_sid_is_refused_before_the_rename(self):
         """A hostile sid in a live meta must never become the rename destination:
-        `down` reaches its meta only through read_meta, which now refuses it — the
+        `down` reaches its meta only through read_meta, which refuses it, so the
         session dir stays put and nothing lands where the sid points."""
-        for bad in ("../../../../tmp/silkgate-repro-escaped",
-                    str(self.tmp / "absolute-escape")):
-            name = "esc" + str(abs(hash(bad)))[:4]
-            self.write_session(name, sid=bad)
-            with mock.patch.object(con, "preflight", lambda *a: None):
-                self.refuses("refusing it", sg.cmd_down,
-                             types.SimpleNamespace(name=name))
-            self.assertTrue(ss.session_dir(name).exists(),
-                            "the refusal must come before any move")
-            escaped = (pt.ARCHIVE_DIR / bad).resolve()
-            self.assertFalse(escaped.exists(),
-                             f"the session dir escaped to {escaped}")
+        planted = [("relative escape", "../../../../tmp/silkgate-repro-escaped"),
+                   ("absolute path", str(self.tmp / "absolute-escape"))]
+        for i, (label, bad) in enumerate(planted):
+            with self.subTest(label):
+                self.write_session(f"esc{i}", sid=bad)
+                with mock.patch.object(con, "preflight", lambda *a: None):
+                    self.refuses("refusing it", sg.cmd_down,
+                                 types.SimpleNamespace(name=f"esc{i}"))
+                self.assertTrue(ss.session_dir(f"esc{i}").exists(),
+                                "the refusal must come before any move")
+                escaped = (pt.ARCHIVE_DIR / bad).resolve()
+                self.assertFalse(escaped.exists(),
+                                 f"the session dir escaped to {escaped}")
 
 
 # -- archive retention ---------------------------------------------------------------
+
+RETAIN_COUNT, RETAIN_DAYS = lc.ARCHIVE_RETAIN_COUNT, lc.ARCHIVE_RETAIN_DAYS
+
+# label, archives (newest first), whether they are past the age limit,
+# SILKGATE_ARCHIVE_RETAIN_DAYS, how many survive. An archive goes only when it is both
+# beyond the newest-count guard and past the age limit, and 0 keeps everything.
+PRUNE_CASES = [
+    ("beyond the count and past the age", RETAIN_COUNT + 5, True, None, RETAIN_COUNT),
+    ("past the age, within the count", 5, True, None, 5),
+    ("beyond the count, within the age", RETAIN_COUNT + 10, False, None, RETAIN_COUNT + 10),
+    ("knob at 0", RETAIN_COUNT + 10, True, "0", RETAIN_COUNT + 10),
+]
+
 
 class TestPruneArchive(JournalCase):
 
@@ -428,48 +451,32 @@ class TestPruneArchive(JournalCase):
         return d
 
     def test_removal_needs_both_beyond_count_and_beyond_age(self):
-        n = lc.ARCHIVE_RETAIN_COUNT + 5
-        dirs = [self.archive_dir(i, age_days=lc.ARCHIVE_RETAIN_DAYS + 10 + i)
-                for i in range(n)]
-        newest_first = sorted(dirs, key=lambda d: d.stat().st_mtime, reverse=True)
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            lc._prune_archive()
-        kept = [d for d in dirs if d.exists()]
-        self.assertEqual(len(kept), lc.ARCHIVE_RETAIN_COUNT)
-        self.assertEqual(set(kept), set(newest_first[:lc.ARCHIVE_RETAIN_COUNT]))
-        self.assertEqual(err.getvalue().count("pruned "), 1, "one summary line")
-        self.assertIn("pruned 5 archived session(s)", err.getvalue())
-
-    def test_age_alone_never_prunes(self):
-        for i in range(5):
-            self.archive_dir(i, age_days=400 + i)
-        lc._prune_archive()
-        self.assertEqual(len(list(pt.ARCHIVE_DIR.iterdir())), 5)
-
-    def test_count_alone_never_prunes(self):
-        for i in range(lc.ARCHIVE_RETAIN_COUNT + 10):
-            self.archive_dir(i, age_days=0)
-        lc._prune_archive()
-        self.assertEqual(len(list(pt.ARCHIVE_DIR.iterdir())),
-                         lc.ARCHIVE_RETAIN_COUNT + 10)
-
-    def test_retention_zero_keeps_everything(self):
-        for i in range(lc.ARCHIVE_RETAIN_COUNT + 10):
-            self.archive_dir(i, age_days=400 + i)
-        os.environ["SILKGATE_ARCHIVE_RETAIN_DAYS"] = "0"
-        self.addCleanup(os.environ.pop, "SILKGATE_ARCHIVE_RETAIN_DAYS", None)
-        lc._prune_archive()
-        self.assertEqual(len(list(pt.ARCHIVE_DIR.iterdir())),
-                         lc.ARCHIVE_RETAIN_COUNT + 10)
+        for label, count, old, knob, kept in PRUNE_CASES:
+            with self.subTest(label), mock.patch.dict(os.environ):
+                shutil.rmtree(pt.ARCHIVE_DIR)
+                pt.ARCHIVE_DIR.mkdir()
+                if knob is not None:
+                    os.environ["SILKGATE_ARCHIVE_RETAIN_DAYS"] = knob
+                newest_first = [self.archive_dir(i, RETAIN_DAYS + 10 + i if old else 0)
+                                for i in range(count)]
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    lc._prune_archive()
+                self.assertEqual([d for d in newest_first if d.exists()],
+                                 newest_first[:kept])
+                pruned = count - kept
+                self.assertEqual(err.getvalue().count("pruned "), 1 if pruned else 0,
+                                 "one summary line, and only when something went")
+                if pruned:
+                    self.assertIn(f"pruned {pruned} archived session(s)", err.getvalue())
 
     def test_foreign_dirs_are_never_touched(self):
         foreign = pt.ARCHIVE_DIR / "keep-me"
         foreign.mkdir()
         past = time.time() - 400 * 86400
         os.utime(foreign, (past, past))
-        for i in range(lc.ARCHIVE_RETAIN_COUNT + 5):
-            self.archive_dir(i, age_days=lc.ARCHIVE_RETAIN_DAYS + 10 + i)
+        for i in range(RETAIN_COUNT + 5):
+            self.archive_dir(i, age_days=RETAIN_DAYS + 10 + i)
         with contextlib.redirect_stderr(io.StringIO()):
             lc._prune_archive()
         self.assertTrue(foreign.exists())
@@ -534,6 +541,35 @@ class TestBrief(JournalCase):
 
 # -- meta additions ------------------------------------------------------------------
 
+# label, silkgate argv, meta fields expected, meta fields that must be absent. Both commands
+# record what was asked for: env names (never values), the ruleset's hash, and tty for run.
+ASK_CASES = [
+    ("run", ["run", "-e", "TOKEN=secretvalue", "-e", "AA=1", "--", "true"],
+     {"env_names": ["AA", "TOKEN"], "tty": False, "allow_git_dir": False},
+     ("base_ref", "brief_path")),
+    ("up", ["up", "--name", "m1", "-e", "TOKEN=secretvalue"],
+     {"env_names": ["TOKEN"], "allow_git_dir": False},
+     ("tty", "base_ref", "brief_path")),
+]
+
+# label, argv before --brief, argv after it, whether the brief is the session default.
+# up's --brief is the session default, landed at provision and recorded in meta. run's is
+# per exec: journaled on its exec_start, never at provision, never in the session meta.
+BRIEF_FLAG_CASES = [
+    ("up", ["up", "--name", "m2"], [], True),
+    ("run", ["run"], ["--", "true"], False),
+]
+
+# label, --branch, --checkout, the base_ref recorded (None: absent). base_ref is the
+# operator's spelling of the base, for display.
+BASE_REF_CASES = [
+    ("--branch alone", "nb", None, "HEAD"),
+    ("--branch from --checkout", "nb", "v1", "v1"),
+    ("--checkout alone", None, "v1", "v1"),
+    ("neither", None, None, None),
+]
+
+
 class TestMetaAdditions(JournalCase):
 
     def spy_main(self, argv):
@@ -562,61 +598,62 @@ class TestMetaAdditions(JournalCase):
         self.assertEqual(caught.exception.code, 42, argv)
         return seen
 
-    def test_run_records_the_ask(self):
-        seen = self.spy_main(["run", "-e", "TOKEN=secretvalue", "-e", "AA=1",
-                              "--", "true"])
-        meta = seen["meta"]
-        self.assertEqual(meta["env_names"], ["AA", "TOKEN"],
-                         "sorted names from -e")
-        self.assertNotIn("secretvalue", json.dumps(meta), "names only, never values")
-        self.assertIs(meta["tty"], False)
-        self.assertIs(meta["allow_git_dir"], False)
-        self.assertEqual(meta["rules_sha256"],
-                         hashlib.sha256(seen["rules_text"].encode()).hexdigest())
-        self.assertNotIn("base_ref", meta)
-        self.assertNotIn("brief_path", meta)
+    def test_run_and_up_record_the_ask(self):
+        for label, argv, expected, absent in ASK_CASES:
+            with self.subTest(label):
+                seen = self.spy_main(argv)
+                meta = seen["meta"]
+                self.assertEqual({k: meta.get(k) for k in expected}, expected)
+                for key in absent:
+                    self.assertNotIn(key, meta)
+                self.assertNotIn("secretvalue", json.dumps(meta), "names only, never values")
+                self.assertEqual(meta["rules_sha256"],
+                                 hashlib.sha256(seen["rules_text"].encode()).hexdigest())
 
-    def test_up_records_the_ask_without_tty(self):
-        seen = self.spy_main(["up", "--name", "m1", "-e", "B=2"])
-        meta = seen["meta"]
-        self.assertEqual(meta["env_names"], ["B"])
-        self.assertNotIn("tty", meta, "tty is a run-only field")
-
-    def test_up_brief_is_the_session_default_in_meta_and_provision(self):
+    def test_brief_is_session_meta_only_for_up(self):
         brief = self.tmp / "task.md"
         brief.write_bytes(b"# do the thing\n")
-        seen = self.spy_main(["up", "--name", "m2", "--brief", str(brief)])
-        self.assertEqual(seen["brief"], b"# do the thing\n")
-        self.assertEqual(seen["meta"]["brief_path"], str(brief.resolve()))
-        self.assertEqual(seen["meta"]["brief_sha256"],
-                         hashlib.sha256(b"# do the thing\n").hexdigest())
-
-    def test_run_brief_is_per_exec_never_session_meta(self):
-        """run's --brief lands at exec time (stored per exec, journaled on its
-        exec_start) — never at provision, never in the session meta."""
-        brief = self.tmp / "task.md"
-        brief.write_bytes(b"# do the thing\n")
-        seen = self.spy_main(["run", "--brief", str(brief), "--", "true"])
-        self.assertIsNone(seen["brief"])
-        self.assertNotIn("brief_path", seen["meta"])
-        self.assertNotIn("brief_sha256", seen["meta"])
+        for label, before, after, session_default in BRIEF_FLAG_CASES:
+            with self.subTest(label):
+                seen = self.spy_main(before + ["--brief", str(brief)] + after)
+                if session_default:
+                    self.assertEqual(seen["brief"], b"# do the thing\n")
+                    self.assertEqual(seen["meta"]["brief_path"], str(brief.resolve()))
+                    self.assertEqual(seen["meta"]["brief_sha256"],
+                                     hashlib.sha256(b"# do the thing\n").hexdigest())
+                else:
+                    self.assertIsNone(seen["brief"])
+                    self.assertNotIn("brief_path", seen["meta"])
+                    self.assertNotIn("brief_sha256", seen["meta"])
 
     def test_base_ref_is_the_operators_spelling(self):
-        args = types.SimpleNamespace(env=[], allow_git_dir=False, branch="nb",
-                                     checkout=None, brief=None)
-        self.assertEqual(sg._observability_meta(args, RULE, None)["base_ref"], "HEAD")
-        args.checkout = "v1"
-        self.assertEqual(sg._observability_meta(args, RULE, None)["base_ref"], "v1")
-        args.branch, args.checkout = None, None
-        self.assertNotIn("base_ref", sg._observability_meta(args, RULE, None))
+        for label, branch, checkout, base_ref in BASE_REF_CASES:
+            with self.subTest(label):
+                args = types.SimpleNamespace(env=[], allow_git_dir=False, branch=branch,
+                                             checkout=checkout, brief=None)
+                meta = sg._observability_meta(args, RULE, None)
+                self.assertEqual(meta.get("base_ref"), base_ref)
+                if base_ref is None:
+                    self.assertNotIn("base_ref", meta)
 
 
 # -- the per-exec brief ------------------------------------------------------------
 
+# label, the session's default brief, the exec's own --brief, the brief_source journaled.
+# The exec's own brief wins. The default is stored and re-landed per exec like an own
+# brief, so an earlier exec's brief cannot shadow it.
+EXEC_BRIEF_CASES = [
+    ("own brief", None, b"# this exec's ask\n", "flag"),
+    ("session default", b"# the default\n", None, "default"),
+    ("own brief beats the default", b"# the default\n", b"# my own\n", "flag"),
+    ("no brief anywhere", None, None, None),
+]
+
+
 class TestExecBrief(JournalCase):
-    """The brief-per-exec contract: the exec's own --brief wins over the session
-    default, the resolved bytes are stored at briefs/<exec_id>.md, journaled with
-    their sha256 and source, and landed in the guest before the command runs."""
+    """The brief-per-exec contract: the resolved bytes are stored at
+    briefs/<exec_id>.md, journaled with their sha256 and source, and landed in the guest
+    before the command runs."""
 
     def run_exec(self, name, flag=None, land_error=None):
         """cmd_exec with the guest seams stubbed -> the landed (sandbox, data) list."""
@@ -635,53 +672,32 @@ class TestExecBrief(JournalCase):
             sg.cmd_exec(args)
         return landed
 
-    def test_flag_brief_is_stored_journaled_and_landed(self):
-        self.write_session("x1")
-        f = self.tmp / "task.md"
-        f.write_bytes(b"# this exec's ask\n")
-        landed = self.run_exec("x1", flag=str(f))
-        start = ss._read_journal(ss.session_dir("x1") / "journal.jsonl")[0]
-        self.assertEqual(start["event"], "exec_start")
-        self.assertEqual(start["brief_source"], "flag")
-        self.assertEqual(start["brief_sha256"],
-                         hashlib.sha256(b"# this exec's ask\n").hexdigest())
-        stored = ss.session_dir("x1") / "briefs" / f"{start['exec_id']}.md"
-        self.assertEqual(stored.read_bytes(), b"# this exec's ask\n")
-        self.assertEqual(landed, [("sg-x1", b"# this exec's ask\n")])
-
-    def test_session_default_covers_a_briefless_exec(self):
-        self.write_session("x2")
-        (ss.session_dir("x2") / "brief.md").write_bytes(b"# the default\n")
-        landed = self.run_exec("x2")
-        start = ss._read_journal(ss.session_dir("x2") / "journal.jsonl")[0]
-        self.assertEqual(start["brief_source"], "default")
-        self.assertEqual(start["brief_sha256"],
-                         hashlib.sha256(b"# the default\n").hexdigest())
-        stored = ss.session_dir("x2") / "briefs" / f"{start['exec_id']}.md"
-        self.assertEqual(stored.read_bytes(), b"# the default\n",
-                         "the default is stored per exec like an own brief")
-        self.assertEqual(landed, [("sg-x2", b"# the default\n")],
-                         "re-landed, so an earlier flag brief cannot shadow it")
-
-    def test_own_flag_beats_the_session_default(self):
-        self.write_session("x3")
-        (ss.session_dir("x3") / "brief.md").write_bytes(b"# the default\n")
-        f = self.tmp / "own.md"
-        f.write_bytes(b"# my own\n")
-        landed = self.run_exec("x3", flag=str(f))
-        start = ss._read_journal(ss.session_dir("x3") / "journal.jsonl")[0]
-        self.assertEqual(start["brief_source"], "flag")
-        self.assertEqual(landed, [("sg-x3", b"# my own\n")])
-
-    def test_no_brief_anywhere_journals_no_fields_and_lands_nothing(self):
-        self.write_session("x4")
-        landed = self.run_exec("x4")
-        start = ss._read_journal(ss.session_dir("x4") / "journal.jsonl")[0]
-        self.assertEqual(start["event"], "exec_start")
-        self.assertNotIn("brief_source", start)
-        self.assertNotIn("brief_sha256", start)
-        self.assertEqual(landed, [])
-        self.assertFalse((ss.session_dir("x4") / "briefs").exists())
+    def test_exec_brief_resolution(self):
+        for i, (label, default, own, source) in enumerate(EXEC_BRIEF_CASES):
+            with self.subTest(label):
+                name = f"x{i}"
+                self.write_session(name)
+                sdir = ss.session_dir(name)
+                if default is not None:
+                    (sdir / "brief.md").write_bytes(default)
+                flag = None
+                if own is not None:
+                    flag = self.tmp / f"own{i}.md"
+                    flag.write_bytes(own)
+                landed = self.run_exec(name, flag=flag and str(flag))
+                start = ss._read_journal(sdir / "journal.jsonl")[0]
+                self.assertEqual(start["event"], "exec_start")
+                self.assertEqual(start.get("brief_source"), source)
+                if source is None:
+                    self.assertNotIn("brief_sha256", start)
+                    self.assertEqual(landed, [])
+                    self.assertFalse((sdir / "briefs").exists())
+                    continue
+                brief = own if own is not None else default
+                self.assertEqual(start["brief_sha256"], hashlib.sha256(brief).hexdigest())
+                self.assertEqual((sdir / "briefs" / f"{start['exec_id']}.md").read_bytes(),
+                                 brief)
+                self.assertEqual(landed, [(f"sg-{name}", brief)])
 
     def test_failed_landing_dies_before_the_exec_starts(self):
         self.write_session("x5")
@@ -787,6 +803,24 @@ class TestExecBrief(JournalCase):
 
 # -- exec journal write points ---------------------------------------------------------
 
+# label, what run_guest does (an rc to return, or an exception to raise), the rc on
+# exec_end. The bracket closes however the exec ends: a Ctrl-C is 130, the shell's
+# convention, and an exit without an int status is null. meta.last_rc follows a known rc.
+EXEC_END_CASES = [
+    ("guest command exits", 7, 7),
+    ("Ctrl-C", KeyboardInterrupt(), 130),
+    ("die with an exit status", SystemExit(5), 5),
+    ("die without one", SystemExit("not an int"), None),
+]
+
+# label, guest token, its detail, the harvest's verdict, the result and detail journaled.
+HARVEST_CASES = [
+    ("no commits", "SILKGATE_NO_COMMITS", "", True, "no_commits", None),
+    ("branch deleted in the guest", "SILKGATE_NO_BRANCH", "", True, "no_branch", None),
+    ("guest unreachable", "SILKGATE_ERROR", "timed out", False, "failed", "timed out"),
+]
+
+
 class TestExecJournal(JournalCase):
 
     def run_cmd(self, fn, args, rc=7):
@@ -814,13 +848,10 @@ class TestExecJournal(JournalCase):
         self.assertEqual(start["argv"], ["echo", "hi"])
         self.assertEqual(start["env_names"], ["FOO"])
         self.assertNotIn("secret", json.dumps(records))
-        self.assertEqual(end["rc"], 7, "rc journaled before sys.exit takes it")
         self.assertEqual(start["exec_id"], end["exec_id"])
         self.assertEqual(start["exec_id"], captured["exec_id"],
                          "the journaled id is the one threaded into the relay")
         self.assertRegex(start["exec_id"], r"^[0-9a-f]{8}$")
-        meta = ss._read_json(ss.session_dir("e1") / "meta.json")
-        self.assertEqual(meta["last_rc"], 7, "exec_end also lands meta.last_rc")
 
     def test_cmd_attach_brackets_run_guest(self):
         self.write_session("e2", command=["claude"])
@@ -831,55 +862,41 @@ class TestExecJournal(JournalCase):
         self.assertEqual(records[0]["via"], "attach")
         self.assertIs(records[0]["tty"], True)
 
-    def test_interrupted_exec_still_closes_its_bracket(self):
-        """A Ctrl-C raises through run_guest; the bracket must still journal exec_end
-        — rc 130, the shell convention for SIGINT — and land it in meta.last_rc."""
-        self.write_session("e3")
-        args = types.SimpleNamespace(name="e3", env=[], tty=False, cmd=["--", "true"])
+    def test_exec_end_records_how_the_exec_ended(self):
+        for i, (label, outcome, rc) in enumerate(EXEC_END_CASES):
+            with self.subTest(label):
+                name = f"end{i}"
+                self.write_session(name)
+                args = types.SimpleNamespace(name=name, env=[], tty=False,
+                                             cmd=["--", "true"])
 
-        def interrupted(*a, **k):
-            raise KeyboardInterrupt
+                def run_guest(*a, **k):
+                    if isinstance(outcome, BaseException):
+                        raise outcome
+                    return outcome
 
-        with mock.patch.object(vm, "run_guest", interrupted), \
-                self.assertRaises(KeyboardInterrupt):
-            sg.cmd_exec(args)
-        records = ss._read_journal(ss.session_dir("e3") / "journal.jsonl")
-        self.assertEqual([r["event"] for r in records], ["exec_start", "exec_end"])
-        self.assertEqual(records[1]["rc"], 130)
-        self.assertEqual(ss._read_json(ss.session_dir("e3") / "meta.json")["last_rc"],
-                         130)
-
-    def test_unknowable_rc_journals_null_and_skips_last_rc(self):
-        """A die() inside run_guest carries no exit status for the guest command: the
-        bracket closes with rc null and meta gains no last_rc."""
-        self.write_session("e4")
-        args = types.SimpleNamespace(name="e4", env=[], tty=False, cmd=["--", "true"])
-
-        def dies(*a, **k):
-            raise SystemExit("not an int")
-
-        with mock.patch.object(vm, "run_guest", dies), self.assertRaises(SystemExit):
-            sg.cmd_exec(args)
-        records = ss._read_journal(ss.session_dir("e4") / "journal.jsonl")
-        self.assertEqual([r["event"] for r in records], ["exec_start", "exec_end"])
-        self.assertIsNone(records[1]["rc"])
-        self.assertNotIn("last_rc", ss._read_json(ss.session_dir("e4") / "meta.json"))
+                with mock.patch.object(vm, "run_guest", run_guest), \
+                        self.assertRaises((SystemExit, KeyboardInterrupt)):
+                    sg.cmd_exec(args)
+                records = ss._read_journal(ss.session_dir(name) / "journal.jsonl")
+                self.assertEqual([r["event"] for r in records], ["exec_start", "exec_end"])
+                self.assertEqual(records[1]["rc"], rc)
+                meta = ss._read_json(ss.session_dir(name) / "meta.json")
+                self.assertEqual(meta.get("last_rc"), rc)
+                if rc is None:
+                    self.assertNotIn("last_rc", meta)
 
     def test_harvest_journals_its_verdict(self):
-        meta = self.write_session("h1", branch="agent/x", base="0" * 40,
-                                  git_dir="/g/.git", workspace="/w")
-        err = io.StringIO()
-        with mock.patch.object(gt, "_bundle_in_guest",
-                               lambda m: ("SILKGATE_NO_COMMITS", "")), \
-                contextlib.redirect_stderr(err):
-            self.assertTrue(gt._harvest_branch(meta))
-        with mock.patch.object(gt, "_bundle_in_guest",
-                               lambda m: ("SILKGATE_ERROR", "timed out")), \
-                contextlib.redirect_stderr(err):
-            self.assertFalse(gt._harvest_branch(meta))
-        records = ss._read_journal(ss.session_dir("h1") / "journal.jsonl")
-        self.assertEqual([r["result"] for r in records], ["no_commits", "failed"])
-        self.assertEqual(records[1]["detail"], "timed out")
+        for i, (label, token, detail, ok, result, recorded) in enumerate(HARVEST_CASES):
+            with self.subTest(label):
+                meta = self.write_session(f"h{i}", branch="agent/x", base="0" * 40,
+                                          git_dir="/g/.git", workspace="/w")
+                with mock.patch.object(gt, "_bundle_in_guest", lambda m: (token, detail)), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(gt._harvest_branch(meta), ok)
+                records = ss._read_journal(ss.session_dir(f"h{i}") / "journal.jsonl")
+                self.assertEqual([(r["event"], r["result"], r["detail"]) for r in records],
+                                 [("harvest", result, recorded)])
 
     def test_harvest_verdict_survives_a_dead_journal(self):
         """The guard the spec pins: a journal failure cannot change the return value."""
@@ -894,6 +911,17 @@ class TestExecJournal(JournalCase):
 
 
 # -- ls: exec summaries and archived rows ----------------------------------------------
+
+# label, the live session's journal as (event, rc) pairs, its EXECS and EXIT cells. EXIT
+# is the newest exec_end's rc, and "-" where none closed or the rc is unknown.
+EXEC_CELLS = [
+    ("no exec yet", [], ["0", "-"]),
+    ("newest exec_end wins", [("exec_start", None), ("exec_end", 7),
+                              ("exec_start", None), ("exec_end", 0)], ["2", "0"]),
+    ("exec without an end", [("exec_start", None)], ["1", "-"]),
+    ("unknown rc", [("exec_start", None), ("exec_end", None)], ["1", "-"]),
+]
+
 
 class TestLsAll(JournalCase):
 
@@ -916,21 +944,28 @@ class TestLsAll(JournalCase):
         ss._journal_into(adir, "down")
         return sid
 
-    def test_default_ls_summarises_execs_without_archived_rows(self):
+    def test_default_ls_has_no_archived_rows(self):
         self.write_session("live1", created=ss.now_iso())
-        ss._journal("live1", "exec_start", exec_id="aa", argv=["true"])
-        ss._journal("live1", "exec_end", exec_id="aa", rc=7)
-        ss._journal("live1", "exec_start", exec_id="bb", argv=["true"])
-        ss._journal("live1", "exec_end", exec_id="bb", rc=0)
         self.archive_session()
         out = self.ls_output()
         header, row = out.splitlines()[:2]
         self.assertEqual(header.split(), ["NAME", "STATUS", "PORT", "MOUNTS", "AGE",
                                           "EXECS", "EXIT"])
         self.assertEqual(row.split()[0], "live1")
-        self.assertEqual(row.split()[-2:], ["2", "0"], "count and the newest rc")
         self.assertNotIn("old1", out)
         self.assertNotIn("archived", out)
+
+    def test_exec_cells_summarise_the_journal(self):
+        for i, (label, journal, cells) in enumerate(EXEC_CELLS):
+            with self.subTest(label):
+                name = f"cells{i}"
+                self.write_session(name, created=ss.now_iso())
+                for event, rc in journal:
+                    fields = {"rc": rc} if event == "exec_end" else {"argv": ["true"]}
+                    ss._journal(name, event, exec_id=f"e{i}", **fields)
+                row = next(ln for ln in self.ls_output().splitlines()
+                           if ln.split()[0] == name)
+                self.assertEqual(row.split()[-2:], cells)
 
     def test_all_appends_archived_rows_with_their_sid(self):
         self.write_session("live1", sid=ss._new_sid("live1"), created=ss.now_iso())
@@ -951,14 +986,33 @@ class TestLsAll(JournalCase):
         self.assertNotIn("no sessions", out)
         self.assertIn(sid, out)
 
-    def test_exec_without_end_shows_a_dash_exit(self):
-        self.write_session("live2", created=ss.now_iso())
-        ss._journal("live2", "exec_start", exec_id="aa", argv=["true"])
-        row = self.ls_output().splitlines()[1]
-        self.assertEqual(row.split()[-2:], ["1", "-"])
-
 
 # -- the exec marker in the relay ------------------------------------------------------
+
+EXECS = vm.GUEST_EXECS
+
+# label, tty, exec_id, what the wrapper must carry, what it must not. A marked exec merges
+# its header into any caller-provided value, writes a pidfile, and keeps its shell (no
+# exec), because the shell's EXIT trap removes the pidfile. An unmarked one adds nothing.
+MARKER_CASES = [
+    ("marked, no tty", False, "cafe1234",
+     ["X-Silkgate-Exec: cafe1234", "${ANTHROPIC_CUSTOM_HEADERS:+",
+      "export ANTHROPIC_CUSTOM_HEADERS", "mkdir -p", f"{EXECS}/cafe1234.pid",
+      f'trap "rm -f {EXECS}/cafe1234.pid'],
+     []),
+    ("marked, tty", True, "beef5678",
+     ["X-Silkgate-Exec: beef5678", "${ANTHROPIC_CUSTOM_HEADERS:+",
+      "export ANTHROPIC_CUSTOM_HEADERS", "mkdir -p", f"{EXECS}/beef5678.pid",
+      f'trap "rm -f {EXECS}/beef5678.pid'],
+     ['exec "$@"']),
+    ("unmarked, tty", True, None,
+     ['exec "$@"'],
+     ["X-Silkgate-Exec", "ANTHROPIC_CUSTOM_HEADERS", "trap"]),
+    ("unmarked, no tty", False, None,
+     [],
+     ["X-Silkgate-Exec", "ANTHROPIC_CUSTOM_HEADERS", "trap"]),
+]
+
 
 class TestExecMarker(JournalCase):
 
@@ -974,34 +1028,14 @@ class TestExecMarker(JournalCase):
                          ["echo", "hi"], tty=tty, exec_id=exec_id)
         return " ".join(seen["argv"])
 
-    def test_relay_argv_carries_the_merged_export_and_the_pidfile(self):
-        text = self.built_argv(False, "cafe1234")
-        self.assertIn("X-Silkgate-Exec: cafe1234", text)
-        self.assertIn("${ANTHROPIC_CUSTOM_HEADERS:+", text,
-                      "a caller-provided value is merged, never clobbered")
-        self.assertIn("export ANTHROPIC_CUSTOM_HEADERS", text)
-        self.assertIn(f"{vm.GUEST_EXECS}/cafe1234.pid", text)
-        self.assertIn("mkdir -p", text)
-        self.assertIn(f'trap "rm -f {vm.GUEST_EXECS}/cafe1234.pid', text,
-                      "the wrapper's own EXIT trap cleans the pidfile up")
-
-    def test_tty_wrapper_carries_the_marker_too(self):
-        text = self.built_argv(True, "beef5678")
-        self.assertIn("X-Silkgate-Exec: beef5678", text)
-        self.assertIn(f"{vm.GUEST_EXECS}/beef5678.pid", text)
-        self.assertIn(f'trap "rm -f {vm.GUEST_EXECS}/beef5678.pid', text)
-        self.assertNotIn('exec "$@"', text,
-                         "an exec would replace the shell and lose the EXIT trap")
-
-    def test_unmarked_tty_wrapper_keeps_its_exec(self):
-        text = self.built_argv(True, None)
-        self.assertIn('exec "$@"', text,
-                      "no marker, no trap — the shell has nothing to stay for")
-
-    def test_no_exec_id_leaves_the_relay_untouched(self):
-        text = self.built_argv(False, None)
-        self.assertNotIn("X-Silkgate-Exec", text)
-        self.assertNotIn("ANTHROPIC_CUSTOM_HEADERS", text)
+    def test_relay_wrapper(self):
+        for label, tty, exec_id, present, absent in MARKER_CASES:
+            with self.subTest(label):
+                text = self.built_argv(tty, exec_id)
+                for needle in present:
+                    self.assertIn(needle, text)
+                for needle in absent:
+                    self.assertNotIn(needle, text)
 
     def test_marker_merges_and_writes_the_pidfile_for_real(self):
         """The wrapper run by a real sh: an existing header value keeps its line, the

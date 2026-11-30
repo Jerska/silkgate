@@ -62,12 +62,16 @@ def _git(*argv, cwd=None):
 
 
 class IngestCase(unittest.TestCase):
-    """One host repo and one 'guest' clone per test, plus the meta a branch session writes."""
+    """One host repo and one 'guest' clone per test (or per table row, through
+    fresh_repos), plus the meta a branch session writes."""
 
     NAME = "abc123"
     BRANCH = "agent/feature"
 
     def setUp(self):
+        self.fresh_repos()
+
+    def fresh_repos(self):
         self.tmp = Path(tempfile.mkdtemp(dir=_SCRATCH)).resolve()
         self.host = self.tmp / "host"
         _git("init", "-q", str(self.host))
@@ -82,6 +86,7 @@ class IngestCase(unittest.TestCase):
         _git("checkout", "-qb", self.BRANCH, self.base, cwd=self.guest)
         self.ws = self.tmp / "ws"
         self.ws.mkdir()
+        self.harvested = None
 
     def meta(self, **extra):
         return {"name": self.NAME, "sandbox": f"sg-{self.NAME}", "branch": self.BRANCH,
@@ -116,21 +121,144 @@ class IngestCase(unittest.TestCase):
                                ref], capture_output=True, text=True, env=_git_env())
         return proc.stdout.strip() if proc.returncode == 0 else None
 
+    def branch(self):
+        return self.host_ref(f"refs/heads/{self.BRANCH}")
+
     def staging(self):
         return self.host_ref(f"refs/silkgate/{self.NAME}/{self.BRANCH}")
 
-
-class TestFirstHarvest(IngestCase):
-
-    def test_happy_path_creates_the_branch(self):
-        tip = self.commit("one")
-        self.commit("two")
+    def first_harvest(self):
+        """One commit harvested -> the meta the next harvest reads."""
+        self.harvested = self.commit("one")
         bundle, tip = self.bundle()
         ok, err = self.ingest(self.meta(), bundle, tip)
         self.assertTrue(ok, err)
-        self.assertEqual(self.host_ref(f"refs/heads/{self.BRANCH}"), tip)
-        self.assertIsNone(self.staging(), "the staging ref is deleted after a promote")
-        self.assertIn("2 commit(s)", err)
+        return self.meta(branch_ingested=self.harvested)
+
+
+class TestIngest(IngestCase):
+    """The one rule: a branch only ever fast-forwards, and refused commits stay reachable
+    at the session's staging ref."""
+
+    # Arrangements: each builds the guest's work and returns (meta, bundle, the tip the
+    # guest reports) for one ingest.
+
+    def two_commits(self):
+        self.commit("one")
+        self.commit("two")
+        return (self.meta(), *self.bundle())
+
+    def later_commit(self):
+        meta = self.first_harvest()
+        self.commit("two")
+        return (meta, *self.bundle())
+
+    def stale_staging(self):
+        # A crashed prior run leaves a staging ref behind; the + refspec overwrites it.
+        self.commit("junk")
+        subprocess.run(["git", "--git-dir", self.git_dir, "fetch", "-q", str(self.guest),
+                        f"+refs/heads/{self.BRANCH}:refs/silkgate/{self.NAME}/{self.BRANCH}"],
+                       check=True, capture_output=True, env=_git_env())
+        self.commit("real")
+        return (self.meta(), *self.bundle())
+
+    def linked_worktree(self):
+        # The ingest lands in the common gitdir, visible from every worktree.
+        _git("worktree", "add", "-q", "--detach", str(self.tmp / "wt"), cwd=self.host)
+        self.commit("one")
+        return (self.meta(), *self.bundle())
+
+    def existing_branch(self):
+        _git("branch", self.BRANCH, self.base, cwd=self.host)
+        self.commit("one")
+        return (self.meta(), *self.bundle())
+
+    def disjoint_history(self):
+        _git("checkout", "-q", "--orphan", "rewrite", cwd=self.guest)
+        (self.guest / "alien.txt").write_text("alien\n")
+        _git("add", "-A", cwd=self.guest)
+        _git("commit", "-qm", "alien", cwd=self.guest)
+        _git("branch", "-Df", self.BRANCH, cwd=self.guest)
+        _git("branch", self.BRANCH, cwd=self.guest)
+        return (self.meta(), *self.bundle())
+
+    def corrupt_bundle(self):
+        self.commit("one")
+        bundle, tip = self.bundle()
+        bundle.write_bytes(b"# v2 git bundle\ngarbage\n")
+        return self.meta(), bundle, tip
+
+    def wrong_tip(self):
+        self.commit("one")
+        bundle, _ = self.bundle()
+        return self.meta(), bundle, self.base
+
+    def missing_bundle(self):
+        return self.meta(), self.ws / ".silkgate.bundle", self.base
+
+    def rewritten_history(self):
+        # The rewritten tip still descends from the base and still matches the CAS old
+        # value: only the ancestry-against-last-harvest rule catches it.
+        meta = self.first_harvest()
+        _git("commit", "-q", "--amend", "-m", "one, rewritten", cwd=self.guest)
+        return (meta, *self.bundle())
+
+    def branch_moved(self):
+        meta = self.first_harvest()
+        _git("update-ref", f"refs/heads/{self.BRANCH}", self.base, cwd=self.host)
+        self.commit("two")
+        return (meta, *self.bundle())
+
+    # label, arrangement, commits since the base. The branch moves to the tip, and the
+    # staging ref is deleted after the promote.
+    ACCEPTS = [
+        ("first harvest creates the branch", two_commits, 2),
+        ("a later harvest fast-forwards", later_commit, 2),
+        ("a stale staging ref self-heals", stale_staging, 2),
+        ("a host repo with a linked worktree", linked_worktree, 1),
+    ]
+
+    # label, arrangement, stderr needle, where the branch stays ("base", "harvested", or
+    # None: absent), whether the guest's commits are kept at the staging ref.
+    REFUSALS = [
+        ("the branch already exists", existing_branch,
+         "moved since the last harvest", "base", True),
+        ("history disjoint from the base", disjoint_history,
+         "descend from the base commit", None, True),
+        ("a corrupt bundle", corrupt_bundle, "does not verify", None, False),
+        ("a reported tip that is not the bundled one", wrong_tip,
+         "not what the guest bundled", None, True),
+        ("a bundle that never landed", missing_bundle, "never landed", None, False),
+        ("rewritten harvested history", rewritten_history,
+         "fast-forward the last harvested tip", "harvested", True),
+        ("the host branch moved by someone else", branch_moved,
+         "moved since the last harvest", "base", True),
+    ]
+
+    def test_fast_forward_is_promoted(self):
+        for label, arrange, commits in self.ACCEPTS:
+            with self.subTest(label):
+                self.fresh_repos()
+                meta, bundle, tip = arrange(self)
+                ok, err = self.ingest(meta, bundle, tip)
+                self.assertTrue(ok, err)
+                self.assertEqual(self.branch(), tip)
+                self.assertIsNone(self.staging(), "the staging ref is deleted after a promote")
+                self.assertIn(f"{commits} commit(s)", err)
+
+    def test_anything_else_is_refused_and_kept(self):
+        for label, arrange, needle, branch, kept in self.REFUSALS:
+            with self.subTest(label):
+                self.fresh_repos()
+                meta, bundle, tip = arrange(self)
+                guest_tip = _git("rev-parse", f"refs/heads/{self.BRANCH}", cwd=self.guest)
+                ok, err = self.ingest(meta, bundle, tip)
+                self.assertFalse(ok)
+                self.assertIn(needle, err)
+                self.assertEqual(self.branch(),
+                                 {"base": self.base, "harvested": self.harvested,
+                                  None: None}[branch])
+                self.assertEqual(self.staging(), guest_tip if kept else None)
 
     def test_exec_bit_survives_the_bundle(self):
         self.commit("tool", exe=True)
@@ -138,67 +266,10 @@ class TestFirstHarvest(IngestCase):
         ok, _ = self.ingest(self.meta(), bundle, tip)
         self.assertTrue(ok)
         mode = _git("ls-tree", tip, "tool.txt", cwd=self.host).split()[0]
-        self.assertEqual(mode, "100755", "the mode rides in the tree — the ritual this kills")
-
-    def test_existing_branch_is_never_moved(self):
-        _git("branch", self.BRANCH, self.base, cwd=self.host)
-        tip = self.commit("one")
-        bundle, tip = self.bundle()
-        ok, err = self.ingest(self.meta(), bundle, tip)
-        self.assertFalse(ok)
-        self.assertEqual(self.host_ref(f"refs/heads/{self.BRANCH}"), self.base,
-                         "the pre-existing branch is untouched")
-        self.assertEqual(self.staging(), tip, "the commits stay reachable at the staging ref")
-        self.assertIn("moved since the last harvest", err)
-
-    def test_disjoint_history_is_refused(self):
-        _git("checkout", "-q", "--orphan", "rewrite", cwd=self.guest)
-        (self.guest / "alien.txt").write_text("alien\n")
-        _git("add", "-A", cwd=self.guest)
-        _git("commit", "-qm", "alien", cwd=self.guest)
-        _git("branch", "-Df", self.BRANCH, cwd=self.guest)
-        _git("branch", self.BRANCH, cwd=self.guest)
-        bundle, tip = self.bundle()
-        ok, err = self.ingest(self.meta(), bundle, tip)
-        self.assertFalse(ok)
-        self.assertIsNone(self.host_ref(f"refs/heads/{self.BRANCH}"))
-        self.assertEqual(self.staging(), tip)
-        self.assertIn("descend from the base commit", err)
-
-    def test_corrupt_bundle_fails_verify(self):
-        self.commit("one")
-        bundle, tip = self.bundle()
-        bundle.write_bytes(b"# v2 git bundle\ngarbage\n")
-        ok, err = self.ingest(self.meta(), bundle, tip)
-        self.assertFalse(ok)
-        self.assertIn("does not verify", err)
-
-    def test_tip_mismatch_is_refused(self):
-        self.commit("one")
-        bundle, tip = self.bundle()
-        ok, err = self.ingest(self.meta(), bundle, self.base)
-        self.assertFalse(ok)
-        self.assertIn("not what the guest bundled", err)
-        self.assertIsNone(self.host_ref(f"refs/heads/{self.BRANCH}"))
-
-    def test_missing_bundle_is_refused(self):
-        ok, err = self.ingest(self.meta(), self.ws / ".silkgate.bundle", self.base)
-        self.assertFalse(ok)
-        self.assertIn("never landed", err)
-
-    def test_stale_staging_ref_self_heals(self):
-        # A crashed prior run leaves a staging ref behind; the + refspec overwrites it.
-        self.commit("junk")
-        subprocess.run(["git", "--git-dir", self.git_dir, "fetch", "-q", str(self.guest),
-                        f"+refs/heads/{self.BRANCH}:refs/silkgate/{self.NAME}/{self.BRANCH}"],
-                       check=True, capture_output=True, env=_git_env())
-        tip = self.commit("real")
-        bundle, tip = self.bundle()
-        ok, err = self.ingest(self.meta(), bundle, tip)
-        self.assertTrue(ok, err)
-        self.assertEqual(self.host_ref(f"refs/heads/{self.BRANCH}"), tip)
+        self.assertEqual(mode, "100755", "the mode rides in the tree")
 
     def test_meta_records_the_ingested_tip(self):
+        """branch_ingested is the old value of the next harvest's compare-and-swap."""
         sdir = pt.SESSIONS_DIR / self.NAME
         sdir.mkdir(parents=True)
         (sdir / "meta.json").write_text(json.dumps(self.meta()))
@@ -212,48 +283,20 @@ class TestFirstHarvest(IngestCase):
         self.assertEqual(meta["branch_ingested"], tip, "the in-memory meta learns it too")
 
 
-class TestLaterHarvests(IngestCase):
-    """The fast-forward-only rule, across a first harvest and everything after it."""
-
-    def first_harvest(self):
-        self.t1 = self.commit("one")
-        bundle, tip = self.bundle()
-        ok, err = self.ingest(self.meta(), bundle, tip)
-        self.assertTrue(ok, err)
-        return self.meta(branch_ingested=self.t1)
-
-    def test_new_commits_fast_forward(self):
-        meta = self.first_harvest()
-        t2 = self.commit("two")
-        bundle, tip = self.bundle()
-        ok, err = self.ingest(meta, bundle, tip)
-        self.assertTrue(ok, err)
-        self.assertEqual(self.host_ref(f"refs/heads/{self.BRANCH}"), t2)
-
-    def test_rewritten_history_is_refused(self):
-        """A rewritten tip still descends from the base and still matches the CAS old
-        value — only the ancestry-against-last-harvest rule catches it."""
-        meta = self.first_harvest()
-        _git("commit", "-q", "--amend", "-m", "one, rewritten", cwd=self.guest)
-        bundle, tip = self.bundle()
-        ok, err = self.ingest(meta, bundle, tip)
-        self.assertFalse(ok)
-        self.assertEqual(self.host_ref(f"refs/heads/{self.BRANCH}"), self.t1,
-                         "the branch stays at the harvested tip")
-        self.assertEqual(self.staging(), tip)
-        self.assertIn("fast-forward the last harvested tip", err)
-
-    def test_host_branch_moved_by_someone_else_is_refused(self):
-        meta = self.first_harvest()
-        _git("update-ref", f"refs/heads/{self.BRANCH}", self.base, cwd=self.host)
-        t2 = self.commit("two")
-        bundle, tip = self.bundle()
-        ok, err = self.ingest(meta, bundle, tip)
-        self.assertFalse(ok)
-        self.assertEqual(self.host_ref(f"refs/heads/{self.BRANCH}"), self.base,
-                         "whoever moved the branch keeps it")
-        self.assertEqual(self.staging(), tip)
-        self.assertIn("moved since the last harvest", err)
+# label, guest token, its detail, whether a harvest already banked commits, the verdict
+# (True: the workspace holds nothing durable), the stderr needle. No token but BUNDLED
+# touches the host branch.
+DISPATCH = [
+    ("no commits since the base", "SILKGATE_NO_COMMITS", "", False, True,
+     "since the base commit"),
+    ("nothing new since the last harvest", "SILKGATE_NO_COMMITS", "", True, True,
+     "since the last harvest"),
+    ("the guest deleted the branch", "SILKGATE_NO_BRANCH", "", False, True,
+     "deleted branch"),
+    ("unreachable guest", "SILKGATE_ERROR", "timed out", False, False, "could not harvest"),
+    ("unreachable guest after a harvest", "SILKGATE_ERROR", "timed out", True, False,
+     "last harvested state"),
+]
 
 
 class TestHarvestDispatch(IngestCase):
@@ -267,52 +310,21 @@ class TestHarvestDispatch(IngestCase):
             ok = gt._harvest_branch(meta)
         return ok, err.getvalue()
 
-    def test_no_commits_is_a_quiet_success(self):
-        ok, err = self.dispatch("SILKGATE_NO_COMMITS")
-        self.assertTrue(ok)
-        self.assertIn("since the base commit", err)
-        self.assertIsNone(self.host_ref(f"refs/heads/{self.BRANCH}"))
-
-    def test_nothing_new_since_last_harvest(self):
-        ok, err = self.dispatch("SILKGATE_NO_COMMITS", branch_ingested=self.base)
-        self.assertTrue(ok)
-        self.assertIn("since the last harvest", err)
-
-    def test_deleted_branch_is_an_explicit_no(self):
-        ok, err = self.dispatch("SILKGATE_NO_BRANCH")
-        self.assertTrue(ok)
-        self.assertIn("deleted branch", err)
-
-    def test_unreachable_guest_keeps_the_workspace(self):
-        ok, err = self.dispatch("SILKGATE_ERROR", "timed out")
-        self.assertFalse(ok)
-        self.assertIn("could not harvest", err)
-
-    def test_unreachable_guest_after_a_harvest_names_the_banked_state(self):
-        ok, err = self.dispatch("SILKGATE_ERROR", "timed out", branch_ingested=self.base)
-        self.assertFalse(ok)
-        self.assertIn("last harvested state", err)
+    def test_tokens(self):
+        for label, token, detail, harvested, verdict, needle in DISPATCH:
+            with self.subTest(label):
+                extra = {"branch_ingested": self.base} if harvested else {}
+                ok, err = self.dispatch(token, detail, **extra)
+                self.assertEqual(ok, verdict)
+                self.assertIn(needle, err)
+                self.assertIsNone(self.branch())
 
     def test_bundled_token_routes_into_ingest(self):
         tip = self.commit("one")
         self.bundle()
         ok, err = self.dispatch("SILKGATE_BUNDLED", tip)
         self.assertTrue(ok, err)
-        self.assertEqual(self.host_ref(f"refs/heads/{self.BRANCH}"), tip)
-
-
-class TestWorktreeHost(IngestCase):
-    """A host repo driven from a linked worktree: the ingest lands in the common gitdir."""
-
-    def test_ingest_from_a_worktree_repo(self):
-        wt = self.tmp / "wt"
-        _git("worktree", "add", "-q", "--detach", str(wt), cwd=self.host)
-        tip = self.commit("one")
-        bundle, tip = self.bundle()
-        ok, err = self.ingest(self.meta(), bundle, tip)
-        self.assertTrue(ok, err)
-        self.assertEqual(_git("rev-parse", f"refs/heads/{self.BRANCH}", cwd=wt), tip,
-                         "the branch is visible from the linked worktree too")
+        self.assertEqual(self.branch(), tip)
 
 
 if __name__ == "__main__":
