@@ -26,11 +26,11 @@ def _find_git_dir(root):
     return None
 
 
-# Every guest path silkgate populates lives under /silkgate: the context and brief, the exec
-# pidfiles, base.git, lfsstore, and gitdir (a branch session's clone). A -v at or under it
-# would shadow them. One above it is as bad: it nests virtiofs, and would put a branch
-# clone's hooks on a host directory. So the refusal runs both ways.
-_RESERVED_DSTS = ("/silkgate",)
+# Guest paths silkgate populates: /silkgate (context, scripts, base.git), /root/lfsstore, and
+# /root/gitdir (a branch session's clone). A -v at or under one would shadow it. One above
+# it is as bad: it nests virtiofs, and would put a branch clone's hooks on a host directory.
+# So the refusal runs both ways.
+_RESERVED_DSTS = ("/silkgate", "/root/lfsstore", "/root/gitdir")
 
 
 def _split_mount(spec):

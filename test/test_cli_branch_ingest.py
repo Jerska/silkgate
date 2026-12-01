@@ -80,7 +80,7 @@ class IngestCase(unittest.TestCase):
         _git("commit", "-qm", "seed", cwd=self.host)
         self.base = _git("rev-parse", "HEAD", cwd=self.host)
         self.git_dir = str((self.host / ".git").resolve())
-        # The 'guest': a clone working the branch, standing in for /silkgate/gitdir.
+        # The 'guest': a clone working the branch, standing in for /root/gitdir.
         self.guest = self.tmp / "guest"
         _git("clone", "-q", str(self.host), str(self.guest))
         _git("checkout", "-qb", self.BRANCH, self.base, cwd=self.guest)

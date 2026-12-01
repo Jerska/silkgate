@@ -80,7 +80,7 @@ credential. Nothing else.**
 **`-v SRC:DST[:ro|rw]` is read-only unless you add `:rw`.**
 
 - Refused: `/`, `$HOME`, silkgate's checkout and state, a relative DST, a DST touching
-  `/silkgate`, and nested or duplicate DSTs.
+  `/silkgate`, `/root/lfsstore` or `/root/gitdir`, and nested or duplicate DSTs.
 - A read-write mount holding a `.git` directory needs `--allow-git-dir`: its hooks would run
   on the host. For the same reason, never run git on the host in a directory a guest wrote.
 - A read-only mount still exposes `.git/config`, where a remote URL can hold a token. Check
