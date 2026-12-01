@@ -36,6 +36,7 @@ sg = pkg.commands
 gt = pkg.git
 pt = pkg.paths
 con = pkg.console
+tl = pkg.tools
 prof = pkg.profile
 mt = pkg.mitm
 im = pkg.images
@@ -415,7 +416,7 @@ class TestTeardownArchive(JournalCase):
         for i, (label, bad) in enumerate(planted):
             with self.subTest(label):
                 self.write_session(f"esc{i}", sid=bad)
-                with mock.patch.object(con, "preflight", lambda *a: None):
+                with mock.patch.object(tl, "preflight", lambda *a: None):
                     self.refuses("refusing it", sg.cmd_down,
                                  types.SimpleNamespace(name=f"esc{i}"))
                 self.assertTrue(ss.session_dir(f"esc{i}").exists(),
@@ -582,7 +583,7 @@ class TestMetaAdditions(JournalCase):
             seen.update(meta=meta_extra, brief=brief, rules_text=rules_text)
             raise SystemExit(42)
 
-        with mock.patch.object(con, "preflight", lambda *a: None), \
+        with mock.patch.object(tl, "preflight", lambda *a: None), \
                 mock.patch.object(im, "ensure_image", lambda *a, **k: "img:1"), \
                 mock.patch.object(mt, "_proxy_running", lambda: True), \
                 mock.patch.object(mt, "ensure_proxy",
@@ -766,7 +767,7 @@ class TestExecBrief(JournalCase):
             self.assertIsNone(brief, "run's brief never rides the provision copy")
             self.write_session(name, **meta_extra)
 
-        with mock.patch.object(con, "preflight", lambda *a: None), \
+        with mock.patch.object(tl, "preflight", lambda *a: None), \
                 mock.patch.object(im, "ensure_image", lambda *a, **k: "img:1"), \
                 mock.patch.object(mt, "_proxy_running", lambda: True), \
                 mock.patch.object(mt, "ensure_proxy",
@@ -1093,7 +1094,7 @@ class TestCaptureWiring(JournalCase):
             seen["env"] = kwargs.get("env")
             return self.fake_proc()
 
-        with mock.patch.object(con, "which", return_value="mitmdump"), \
+        with mock.patch.object(tl, "which", return_value="mitmdump"), \
                 mock.patch.object(sg.subprocess, "Popen", fake_popen), \
                 mock.patch.object(mt.socket, "create_connection", mock.MagicMock()):
             result = fn(*args)
@@ -1120,7 +1121,7 @@ class TestCaptureWiring(JournalCase):
             seen["env"] = kwargs.get("env")
             return proc
 
-        with mock.patch.object(con, "which", return_value="mitmdump"), \
+        with mock.patch.object(tl, "which", return_value="mitmdump"), \
                 mock.patch.object(sg.subprocess, "Popen", fake_popen), \
                 self.assertRaises(SystemExit):
             sg.cmd_proxy(types.SimpleNamespace(with_=None, rule=[RULE.strip()],

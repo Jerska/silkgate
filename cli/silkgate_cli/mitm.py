@@ -13,7 +13,7 @@ from pathlib import Path
 
 import rule_engine
 
-from . import console, foreground, paths, sessions
+from . import console, foreground, paths, sessions, tools
 
 
 # Mirrored in doc/PROXY.md (The port pool). Update both.
@@ -128,6 +128,10 @@ PROXY_READY_TIMEOUT = 15
 _BIND_FAILURE = b"address already in use"
 
 
+def _tail(path, lines=10):
+    return "\n".join(path.read_text(errors="replace").splitlines()[-lines:])
+
+
 def _wait_proxy_ready(proc, ports, log_path):
     """Block until the new mitmdump answers on every address, or stop it and die.
 
@@ -138,10 +142,10 @@ def _wait_proxy_ready(proc, ports, log_path):
     addr = _probe_addr(ports[0])
     while True:
         if proc.poll() is not None:
-            console.die(f"proxy exited at startup — {log_path}:\n{console.tail(log_path)}")
+            console.die(f"proxy exited at startup — {log_path}:\n{_tail(log_path)}")
         if _BIND_FAILURE in log_path.read_bytes().lower():
             foreground.stop(proc)
-            console.die(f"proxy failed to bind — {log_path}:\n{console.tail(log_path)}")
+            console.die(f"proxy failed to bind — {log_path}:\n{_tail(log_path)}")
         try:
             for port in ports:
                 for addr in _probe_addrs(port):
@@ -153,7 +157,7 @@ def _wait_proxy_ready(proc, ports, log_path):
         if time.monotonic() >= deadline:
             foreground.stop(proc)
             console.die(f"proxy did not answer at {addr[0]}:{addr[1]} within "
-                        f"{PROXY_READY_TIMEOUT}s — {log_path}:\n{console.tail(log_path)}")
+                        f"{PROXY_READY_TIMEOUT}s — {log_path}:\n{_tail(log_path)}")
         time.sleep(0.2)
 
 
@@ -234,7 +238,7 @@ def start_proxy(rules_text, port):
     (_port_free, _wait_proxy_ready), because a bare connect can't tell this proxy from a
     squatter. An orphaned proxy would answer while ours died, and a verify guest would run
     under the wrong ruleset."""
-    mitmdump = console.which("mitmdump", "pip install mitmproxy")
+    mitmdump = tools.which("mitmdump", "pip install mitmproxy")
     if not _port_free(port):
         console.die(_port_in_use_error(port))
     paths.LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -273,7 +277,7 @@ def ensure_ca():
     with no rules.
     """
     if not paths.MITM_CA.is_file():
-        mitmdump = console.which("mitmdump", "pip install mitmproxy")
+        mitmdump = tools.which("mitmdump", "pip install mitmproxy")
         console.say("generating the mitmproxy CA (first run)…")
         with tempfile.TemporaryDirectory(prefix="silkgate-ca-") as tmp:
             addon = Path(tmp) / "shutdown_after_startup.py"
@@ -399,7 +403,7 @@ def start_shared_proxy(base_port, ports=None):
     (_pinned_pool). Either way, every port is checked free before the spawn, and ready
     means all of them answer, with the child and its log watched (see start_proxy).
     proxy.json appears only then, so it never records a proxy that didn't come up."""
-    mitmdump = console.which("mitmdump", "pip install mitmproxy")
+    mitmdump = tools.which("mitmdump", "pip install mitmproxy")
     if ports is None:
         ports = _find_free_pool(base_port)
     paths.LOG_DIR.mkdir(parents=True, exist_ok=True)

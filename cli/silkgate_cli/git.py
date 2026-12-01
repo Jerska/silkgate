@@ -4,7 +4,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from . import console, mount, paths, sessions, vm
+from . import console, mount, paths, sessions, tools, vm
 
 
 # --- checkout/branch sessions: a clone in the guest, from the host repo ---------
@@ -37,7 +37,7 @@ def _git(git_dir, *argv):
     """One bounded host-git call, or None on timeout. Its own session: harvest runs inside
     _deferred_interrupts after a Ctrl-C already hit the foreground group."""
     try:
-        return subprocess.run([console.which("git"), "--git-dir", str(git_dir), *argv],
+        return subprocess.run([tools.which("git"), "--git-dir", str(git_dir), *argv],
                               capture_output=True, text=True, start_new_session=True,
                               timeout=_GIT_TIMEOUT, env=_host_git_env())
     except subprocess.TimeoutExpired:
@@ -79,14 +79,14 @@ def _checkout_repo(flag, ref, profiles, env):
                         "git environment")
     if ref.startswith("-") or any(c.isspace() or ord(c) < 0x20 for c in ref):
         console.die(f"invalid ref {ref!r}")
-    probe = subprocess.run([console.which("git"), "rev-parse", "--path-format=absolute",
+    probe = subprocess.run([tools.which("git"), "rev-parse", "--path-format=absolute",
                             "--git-common-dir", "--show-toplevel"],
                            capture_output=True, text=True, env=_host_git_env())
     if probe.returncode:
         console.die(f"{flag} needs the current directory to be inside a git work tree — cd into "
                     "the repo this session should check out")
     git_dir, repo_root = probe.stdout.splitlines()[:2]
-    base = subprocess.run([console.which("git"), "rev-parse", "--verify", f"{ref}^{{commit}}"],
+    base = subprocess.run([tools.which("git"), "rev-parse", "--verify", f"{ref}^{{commit}}"],
                           capture_output=True, text=True, env=_host_git_env())
     if base.returncode:
         console.die(f"cannot resolve {ref!r} to a commit in this repository — {flag} needs a "
@@ -112,10 +112,10 @@ def _branch_spec(branch, profiles, env, ref="HEAD"):
     if branch.startswith("-") or any(c.isspace() or ord(c) < 0x20 for c in branch):
         console.die(f"invalid branch name {branch!r}")
     git_dir, repo_root, base = _checkout_repo("--branch", ref, profiles, env)
-    if subprocess.run([console.which("git"), "check-ref-format", "--branch", branch],
+    if subprocess.run([tools.which("git"), "check-ref-format", "--branch", branch],
                       capture_output=True, env=_host_git_env()).returncode:
         console.die(f"invalid branch name {branch!r} (git check-ref-format refused it)")
-    if not subprocess.run([console.which("git"), "--git-dir", git_dir, "show-ref", "--verify",
+    if not subprocess.run([tools.which("git"), "--git-dir", git_dir, "show-ref", "--verify",
                            "--quiet", f"refs/heads/{branch}"], capture_output=True,
                           env=_host_git_env()).returncode:
         console.die(f"branch {branch!r} already exists — the branch is this session's "

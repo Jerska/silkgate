@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from . import console, mitm, paths
+from . import console, mitm, paths, tools
 
 
 BASE_IMAGE = "debian:bookworm-slim"   # profiles layer on top of this
@@ -131,8 +131,8 @@ def docker_env():
 
 def build_image(profiles, *, base=BASE_IMAGE, platform_=None):
     """Build (and load into msb) the image these profiles describe; return its ref."""
-    docker = console.which("docker", "images are built with docker, then loaded into msb")
-    msb = console.which("msb", "curl -fsSL https://install.microsandbox.dev | sh")
+    docker = tools.which("docker", "images are built with docker, then loaded into msb")
+    msb = tools.which("msb", "curl -fsSL https://install.microsandbox.dev | sh")
     plat = platform_ or _DOCKER_PLATFORMS.get(platform.machine().lower())
     if plat is None:
         console.die(f"unknown host arch {platform.machine()!r} — pass --platform (e.g. "

@@ -32,6 +32,7 @@ pkg = clipkg.load("sg_cli_settings", home=_SCRATCH)
 sg = pkg.commands
 pt = pkg.paths
 con = pkg.console
+tl = pkg.tools
 prof = pkg.profile
 mt = pkg.mitm
 im = pkg.images
@@ -263,7 +264,7 @@ class TestRunUpWiring(SettingsCase):
             seen.update(settings=settings, settings_paths=settings_paths)
             raise SystemExit(42)
 
-        with mock.patch.object(con, "preflight", lambda *binaries: None), \
+        with mock.patch.object(tl, "preflight", lambda *binaries: None), \
                 mock.patch.object(im, "ensure_image", lambda *a, **k: "img:1"), \
                 mock.patch.object(mt, "_proxy_running", lambda: True), \
                 mock.patch.object(mt, "ensure_proxy",

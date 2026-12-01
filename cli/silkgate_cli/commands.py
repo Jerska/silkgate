@@ -11,8 +11,8 @@ from uuid import uuid4
 
 import rule_engine
 
-from . import (briefing, console, foreground, git, images, lifecycle, mitm, mount, paths, profile,
-               sessions, vm)
+from . import (briefing, console, foreground, git, images, lifecycle, mitm, mount, paths,
+               profile, sessions, tools, vm)
 
 
 # --- commands ------------------------------------------------------------------
@@ -20,7 +20,7 @@ from . import (briefing, console, foreground, git, images, lifecycle, mitm, moun
 def cmd_build(args):
     profiles = profile.resolve_profiles(args.with_ or [])
     profile.load_ruleset(profile.compose_rules(profiles))  # bad rules fail before a long build
-    console.preflight(*console._build_tools())              # every missing tool, pre-docker
+    tools.preflight(*tools._build_tools())              # every missing tool, pre-docker
     ref = images.build_image(profiles, base=args.base, platform_=args.platform)
     console.say(f"loaded {ref} into msb")
     print(ref)
@@ -86,7 +86,7 @@ def cmd_doctor(args):
     call: whether containment actually holds is `silkgate verify`'s question."""
     rows = [("TOOL", "STATUS")]
     missing = []
-    for binary, hint in console._TOOL_HINTS.items():
+    for binary, hint in tools._TOOL_HINTS.items():
         path = shutil.which(binary)
         rows.append((binary, path or f"missing — {hint}"))
         if path is None:
@@ -94,7 +94,7 @@ def cmd_doctor(args):
     _print_table(rows)
     sys.stdout.flush()                    # the verdict goes to stderr; table first, even piped
     if missing:
-        console.die(f"missing {len(missing)} of {len(console._TOOL_HINTS)} tools")
+        console.die(f"missing {len(missing)} of {len(tools._TOOL_HINTS)} tools")
     console.say("toolchain complete")
 
 
@@ -109,7 +109,7 @@ def cmd_proxy(args):
     if not rules_text.strip():
         console.die("no rules — pass --with PROFILE and/or --rule 'host/path GET'")
     profile.check_secrets(profile.load_ruleset(rules_text))
-    mitmdump = console.which("mitmdump", "pip install mitmproxy")
+    mitmdump = tools.which("mitmdump", "pip install mitmproxy")
     paths.LOG_DIR.mkdir(parents=True, exist_ok=True)
     mitm._prune_logs()
     stamp = f"{datetime.now():%Y%m%d-%H%M%S}"
@@ -152,8 +152,8 @@ def cmd_run(args):
     # The ask is well-formed; now the whole toolchain shortfall in one report, before any
     # host process. An explicit --image is run as-is, never built, so docker is not its
     # business.
-    console.preflight(*(() if args.image else console._build_tools()), "msb", "mitmdump",
-                      *(("git",) if args.branch or args.checkout is not None else ()))
+    tools.preflight(*(() if args.image else tools._build_tools()), "msb", "mitmdump",
+                    *(("git",) if args.branch or args.checkout is not None else ()))
     tty = args.tty if args.tty is not None else sys.stdin.isatty()
     if args.branch:
         spec = git._branch_spec(args.branch, profiles, args.env, args.checkout or "HEAD")
@@ -371,8 +371,8 @@ def cmd_up(args):
     # The ask is well-formed; now the whole toolchain shortfall in one report, before any
     # host process. An explicit --image is run as-is, never built, so docker is not its
     # business.
-    console.preflight(*(() if args.image else console._build_tools()), "msb", "mitmdump",
-                      *(("git",) if args.branch or args.checkout is not None else ()))
+    tools.preflight(*(() if args.image else tools._build_tools()), "msb", "mitmdump",
+                    *(("git",) if args.branch or args.checkout is not None else ()))
     if args.branch:
         spec = git._branch_spec(args.branch, profiles, args.env, args.checkout or "HEAD")
     elif args.checkout is not None:
@@ -495,7 +495,7 @@ def cmd_down(args):
         console.die(f"no such session: {args.name!r} (silkgate ls)")
     # Teardown needs msb to stop/rm the guest; without this, its absence surfaces as
     # "msb rm failed — session kept", which reads as a broken sandbox, not a missing tool.
-    console.preflight("msb", *(("git",) if meta.get("branch") else ()))
+    tools.preflight("msb", *(("git",) if meta.get("branch") else ()))
     keep = _down_session(meta)
     console.say(f"session {args.name} down")
     if keep:
@@ -510,7 +510,7 @@ def cmd_harvest(args):
         console.die(f"no such session: {args.name!r} (silkgate ls)")
     if not meta.get("branch"):
         console.die(f"session {args.name!r} has no --branch — nothing to harvest")
-    console.preflight("msb", "git")
+    tools.preflight("msb", "git")
     sys.exit(0 if git._harvest_branch(meta) else 1)
 
 

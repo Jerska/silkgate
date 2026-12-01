@@ -40,6 +40,7 @@ vf = pkg.verify
 gt = pkg.git
 pt = pkg.paths
 con = pkg.console
+tl = pkg.tools
 prof = pkg.profile
 mt = pkg.mitm
 im = pkg.images
@@ -117,7 +118,7 @@ class CliCase(unittest.TestCase):
     def no_preflight(self):
         """Preflight stub for tests about what lies past it — this suite must pass on a
         machine with no docker/msb/mitmproxy installed."""
-        return mock.patch.object(con, "preflight", lambda *binaries: None)
+        return mock.patch.object(tl, "preflight", lambda *binaries: None)
 
     def provision_capture(self, argv):
         """Everything cmd_run/cmd_up hand _provision_session, captured at the call and
@@ -1124,7 +1125,7 @@ class TestVerifyScoring(CliCase):
 
 class TestPreflight(CliCase):
     """One failed run must name every absent tool with its install command, and which()
-    stays behind it as the per-use check. Hints come from con._TOOL_HINTS rather than
+    stays behind it as the per-use check. Hints come from tl._TOOL_HINTS rather than
     being spelled out again, so rewording a hint cannot leave these asserting stale text.
     """
 
@@ -1147,7 +1148,7 @@ class TestPreflight(CliCase):
         ca_path.unlink(missing_ok=True)                     # a prior call may have left one
         if ca:
             ca_path.write_text("not a real CA")
-        with mock.patch.object(con, "preflight", spy), \
+        with mock.patch.object(tl, "preflight", spy), \
                 mock.patch.object(pt, "MITM_CA", ca_path), \
                 mock.patch.object(sys, "argv", ["silkgate"] + argv), \
                 contextlib.redirect_stderr(io.StringIO()), \
@@ -1188,13 +1189,13 @@ class TestPreflight(CliCase):
     def test_a_complete_toolchain_passes_silently(self):
         err = io.StringIO()
         with self.path_holding("docker", "msb", "mitmdump"), contextlib.redirect_stderr(err):
-            con.preflight("docker", "msb", "mitmdump")
+            tl.preflight("docker", "msb", "mitmdump")
         self.assertEqual(err.getvalue(), "")
 
     WHICH = [
         # (absent binary, the call site's hint, the hint the refusal carries, one it drops)
-        ("mitmdump", "pip install mitmproxy", con._TOOL_HINTS["mitmdump"], None),
-        ("docker", "a stale hint", con._TOOL_HINTS["docker"], "a stale hint"),  # the table wins
+        ("mitmdump", "pip install mitmproxy", tl._TOOL_HINTS["mitmdump"], None),
+        ("docker", "a stale hint", tl._TOOL_HINTS["docker"], "a stale hint"),  # the table wins
         ("exotic", "install exotic", "install exotic", None),     # unknown to the table
     ]
 
@@ -1202,12 +1203,12 @@ class TestPreflight(CliCase):
         with self.path_holding():
             for binary, hint, shown, dropped in self.WHICH:
                 with self.subTest(binary):
-                    message = self.refuses(f"{binary} not found", con.which, binary, hint)
+                    message = self.refuses(f"{binary} not found", tl.which, binary, hint)
                     self.assertIn(shown, message)
                     if dropped:
                         self.assertNotIn(dropped, message)
         with self.path_holding("docker"):
-            self.assertEqual(con.which("docker"), "/fake/bin/docker")
+            self.assertEqual(tl.which("docker"), "/fake/bin/docker")
 
     def test_commands_needing_nothing_run_with_the_toolchain_absent(self):
         with self.path_holding():
@@ -1234,7 +1235,7 @@ class TestPreflight(CliCase):
                 mock.patch.object(sys, "argv",
                                   ["silkgate", "exec", "lazy1", "--no-tty", "--", "true"]):
             message = self.refuses("msb not found", pkg.main.main)
-        self.assertIn(con._TOOL_HINTS["msb"], message)
+        self.assertIn(tl._TOOL_HINTS["msb"], message)
 
 
 class TestDoctor(CliCase):
@@ -1254,7 +1255,7 @@ class TestDoctor(CliCase):
         return out.getvalue(), err.getvalue(), code
 
     def test_doctor(self):
-        tools = con._TOOL_HINTS
+        tools = tl._TOOL_HINTS
         n = len(tools)
         for label, present, ok, out_has, out_lacks, err_has in (
                 ("nothing installed", (), False,
@@ -1328,7 +1329,7 @@ class TestMarkedArgparse(CliCase):
         # A plain run's toolchain — git is in _TOOL_HINTS too, but only --checkout/--branch
         # demand it.
         for binary in ("docker", "msb", "mitmdump"):
-            self.assertIn(f"{binary} — {con._TOOL_HINTS[binary]}".encode(), proc.stderr)
+            self.assertIn(f"{binary} — {tl._TOOL_HINTS[binary]}".encode(), proc.stderr)
 
 
 class GitRepoCase(CliCase):
@@ -1381,7 +1382,7 @@ class TestRunName(GitRepoCase):
 
     def test_invalid_name_dies_before_preflight(self):
         preflight = mock.Mock()
-        with mock.patch.object(con, "preflight", preflight), \
+        with mock.patch.object(tl, "preflight", preflight), \
                 mock.patch.object(sys, "argv",
                                   ["silkgate", "run", "--name", "a b", "--", "true"]):
             self.refuses("invalid session name", pkg.main.main)

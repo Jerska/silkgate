@@ -9,7 +9,7 @@ import threading
 import time
 from uuid import uuid4
 
-from . import console, foreground, lifecycle, mitm, paths, profile, vm
+from . import console, foreground, lifecycle, mitm, paths, profile, tools, vm
 
 
 # The full check installs its own probe tools *through* the proxy, then trusts the CA so
@@ -58,7 +58,7 @@ def _declared_checks(path=None):
         return frozenset(), frozenset(), {}
     declared = _CHECK_DECL.findall(text)
     return (frozenset(int(n) for n, _, _ in declared),
-            frozenset(int(n) for n, tools, _ in declared if tools == "none"),
+            frozenset(int(n) for n, gates, _ in declared if gates == "none"),
             {int(n): subject for n, _, subject in declared if subject})
 
 
@@ -939,7 +939,7 @@ def _verify_port(port):
 
 
 def cmd_verify(args):
-    console.preflight("msb", "mitmdump")
+    tools.preflight("msb", "mitmdump")
     args.port = _verify_port(args.port)
     _reap_leaked_verify_guests()
     rules_text = profile.compose_rules(profile.resolve_profiles(["probe"], allow_verify_only=True))

@@ -50,6 +50,7 @@ MOD = pkg.commands
 LOGS = pkg.logs
 PATHS = pkg.paths
 CONSOLE = pkg.console
+TOOLS = pkg.tools
 MITM = pkg.mitm
 SESSIONS = pkg.sessions
 
@@ -300,7 +301,7 @@ class CreationSitePruneTest(SilkgateTest):
                  types.SimpleNamespace(with_=None, rule=[RULE], port=18090))))
 
     def test_every_log_creating_path_prunes_and_spares_the_live_log(self):
-        self.enterContext(mock.patch.object(CONSOLE, "which", return_value="mitmdump"))
+        self.enterContext(mock.patch.object(TOOLS, "which", return_value="mitmdump"))
         self.enterContext(mock.patch.object(MOD.subprocess, "Popen",
                                             return_value=self.fake_proc()))
         self.enterContext(mock.patch.object(MITM.socket, "create_connection"))
@@ -334,7 +335,7 @@ class CmdProxyTest(SilkgateTest):
     )
 
     def run_cmd_proxy(self, port=18090):
-        with mock.patch.object(CONSOLE, "which", return_value="mitmdump"), \
+        with mock.patch.object(TOOLS, "which", return_value="mitmdump"), \
              mock.patch.object(MOD.subprocess, "Popen",
                                return_value=self.fake_proc()) as popen:
             with self.assertRaises(SystemExit) as ctx:

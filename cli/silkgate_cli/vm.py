@@ -7,7 +7,7 @@ import subprocess
 import sys
 import termios
 
-from . import briefing, console, foreground, mitm
+from . import briefing, console, foreground, mitm, tools
 
 
 GUEST_EXECS = "/silkgate/execs"               # one pidfile per exec, <exec_id>.pid
@@ -18,12 +18,12 @@ TIER1_PROBE_TARGET = "1.1.1.1:443"   # must be a live public service: the probe 
 # --- msb session guests -----------------------------------------------------
 
 def _msb():
-    return console.which("msb", "curl -fsSL https://install.microsandbox.dev | sh")
+    return tools.which("msb", "curl -fsSL https://install.microsandbox.dev | sh")
 
 
 def msb_argv(image, cmd, port, *, pull_never=True, mounts=()):
     """One-shot `msb run` of a guest locked to one proxy port (the verify path)."""
-    argv = [console.which("msb", "curl -fsSL https://install.microsandbox.dev | sh"), "run", image]
+    argv = [tools.which("msb", "curl -fsSL https://install.microsandbox.dev | sh"), "run", image]
     if pull_never:
         argv += ["--pull", "never"]
     for m in mounts:
