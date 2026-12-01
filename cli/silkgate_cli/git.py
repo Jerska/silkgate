@@ -16,7 +16,7 @@ from . import console, mount, paths, sessions, tools, vm
 # The one writable piece of host git state is `.git/lfs`, which is SHA-checked on read: a
 # hostile guest can force a re-download, never swap content.
 
-_BRANCH_ENV = ("GIT_DIR=/root/gitdir/.git", "GIT_WORK_TREE=/workspace")
+_BRANCH_ENV = ("GIT_DIR=/silkgate/gitdir/.git", "GIT_WORK_TREE=/workspace")
 _GIT_TIMEOUT = 120                 # host git during harvest: bounded, per the deferral contract
 # Every repo-location override git(1) honors from the environment. Host git here must act
 # on the repository named by cwd or --git-dir, never one a parent process exported — run
@@ -161,7 +161,7 @@ def _branch_workspace(spec, name):
     # (measured, git-lfs 3.3.0 has no copy fallback). One mount = one filesystem, and the
     # guest-side storage layout matches the host's byte for byte.
     if (Path(spec["git_dir"]) / "lfs").is_dir():
-        mounts.append(f"{spec['git_dir']}/lfs:/root/lfsstore:rw")
+        mounts.append(f"{spec['git_dir']}/lfs:/silkgate/lfsstore:rw")
     return ws, mounts
 
 
@@ -174,7 +174,7 @@ def _checkout_workspace(spec):
     mounts = [f"{spec['git_dir']}:/silkgate/base.git:ro"]
     # The whole of .git/lfs, for the same EXDEV reason as _branch_workspace above.
     if (Path(spec["git_dir"]) / "lfs").is_dir():
-        mounts.append(f"{spec['git_dir']}/lfs:/root/lfsstore:rw")
+        mounts.append(f"{spec['git_dir']}/lfs:/silkgate/lfsstore:rw")
     return mounts
 
 
@@ -186,14 +186,14 @@ _BRANCH_SETUP_SH = """\
 set -eu
 branch=$1; base=$2; session=$3
 unset GIT_DIR GIT_WORK_TREE
-git clone --quiet --no-checkout /silkgate/base.git /root/gitdir
-if [ -d /silkgate/base.git/hooks ]; then cp -a /silkgate/base.git/hooks/. /root/gitdir/.git/hooks/; fi
-if [ -d /silkgate/base.git/logs ]; then mkdir -p /root/gitdir/.git/logs && cp -a /silkgate/base.git/logs/. /root/gitdir/.git/logs/; fi
-git -C /root/gitdir config lfs.storage /root/lfsstore
-if command -v git-lfs >/dev/null 2>&1; then git -C /root/gitdir lfs install --skip-repo >/dev/null; fi
-git -C /root/gitdir config user.name "Claude (silkgate/$session)"
-git -C /root/gitdir config user.email "claude-$session@silkgate.invalid"
-export GIT_DIR=/root/gitdir/.git GIT_WORK_TREE=/workspace
+git clone --quiet --no-checkout /silkgate/base.git /silkgate/gitdir
+if [ -d /silkgate/base.git/hooks ]; then cp -a /silkgate/base.git/hooks/. /silkgate/gitdir/.git/hooks/; fi
+if [ -d /silkgate/base.git/logs ]; then mkdir -p /silkgate/gitdir/.git/logs && cp -a /silkgate/base.git/logs/. /silkgate/gitdir/.git/logs/; fi
+git -C /silkgate/gitdir config lfs.storage /silkgate/lfsstore
+if command -v git-lfs >/dev/null 2>&1; then git -C /silkgate/gitdir lfs install --skip-repo >/dev/null; fi
+git -C /silkgate/gitdir config user.name "Claude (silkgate/$session)"
+git -C /silkgate/gitdir config user.email "claude-$session@silkgate.invalid"
+export GIT_DIR=/silkgate/gitdir/.git GIT_WORK_TREE=/workspace
 git checkout -b "$branch" "$base"
 """
 
@@ -216,7 +216,7 @@ base=$1; session=$2
 git clone --quiet --no-checkout /silkgate/base.git /workspace
 if [ -d /silkgate/base.git/hooks ]; then cp -a /silkgate/base.git/hooks/. /workspace/.git/hooks/; fi
 if [ -d /silkgate/base.git/logs ]; then mkdir -p /workspace/.git/logs && cp -a /silkgate/base.git/logs/. /workspace/.git/logs/; fi
-git -C /workspace config lfs.storage /root/lfsstore
+git -C /workspace config lfs.storage /silkgate/lfsstore
 if command -v git-lfs >/dev/null 2>&1; then git -C /workspace lfs install --skip-repo >/dev/null; fi
 git -C /workspace config user.name "Claude (silkgate/$session)"
 git -C /workspace config user.email "claude-$session@silkgate.invalid"

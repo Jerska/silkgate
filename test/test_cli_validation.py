@@ -397,10 +397,10 @@ class TestMountGuards(CliCase):
     def specs(self, specs):
         return [spec.format(**self.paths) for spec in specs]
 
-    RESERVED = ("/silkgate", "/silkgate/base.git", "/root/lfsstore", "/root/lfsstore/objects",
-                "/root",                    # above lfsstore and gitdir
-                "/root/gitdir",             # a branch session's clone
-                "/root/gitdir/objects")
+    RESERVED = ("/silkgate", "/silkgate/base.git", "/silkgate/lfsstore",
+                "/silkgate/lfsstore/objects",
+                "/silkgate/gitdir",         # a branch session's clone
+                "/silkgate/gitdir/objects")
 
     REFUSED = [
         # (label, specs, allow_git_dir, phrases the refusal carries)
@@ -488,8 +488,10 @@ class TestMountGuards(CliCase):
          False, [("{t}/repo/.silkgate/sandboxes/x", "/workspace", "rw")], None),
         ("a shared prefix is no nest", ["{t}/project:/data", "{t}/other:/database"], False,
          [("{t}/project", "/data", "ro"), ("{t}/other", "/database", "ro")], None),
-        ("a sibling of a reserved path", ["{t}/project:/root/caches"], False,
-         [("{t}/project", "/root/caches", "ro")], None),
+        ("a sibling of the reserved path", ["{t}/project:/silkgate-cache"], False,
+         [("{t}/project", "/silkgate-cache", "ro")], None),
+        ("the guest's home", ["{t}/project:/root"], False,
+         [("{t}/project", "/root", "ro")], None),
     ]
 
     def test_accepted(self):
@@ -1540,11 +1542,11 @@ class TestBranchGuards(GitRepoCase):
         self.assertEqual(Path(ws), (root / ".silkgate" / "sandboxes" / "n1").resolve())
         self.assertIn(f"{ws}:/workspace:rw", mounts)
         self.assertIn(f"{root / '.git'}:/silkgate/base.git:ro", mounts)
-        self.assertFalse(any("/root/lfsstore" in m for m in mounts),
+        self.assertFalse(any("/silkgate/lfsstore" in m for m in mounts),
                          "no lfs mount when the repo has no .git/lfs")
         (root / ".git" / "lfs").mkdir()
         _, mounts = gt._branch_workspace(self.spec_for(root), "n2")
-        self.assertIn(f"{root / '.git' / 'lfs'}:/root/lfsstore:rw", mounts)
+        self.assertIn(f"{root / '.git' / 'lfs'}:/silkgate/lfsstore:rw", mounts)
 
     def test_branch_workspace_refuses_a_leftover(self):
         root = self.tmp / "proj"
@@ -1780,7 +1782,7 @@ class TestCheckoutSessions(GitRepoCase):
         self.assertEqual(mounts, [f"{root / '.git'}:/silkgate/base.git:ro"])
         self.assertFalse(any("/workspace" in m for m in mounts), "no /workspace mount")
         (root / ".git" / "lfs").mkdir()
-        self.assertIn(f"{root / '.git' / 'lfs'}:/root/lfsstore:rw",
+        self.assertIn(f"{root / '.git' / 'lfs'}:/silkgate/lfsstore:rw",
                       gt._checkout_workspace(spec))
 
     def test_checkout_session_provisions_without_workspace(self):

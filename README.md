@@ -166,7 +166,7 @@ Details: [doc/GIT.md](doc/GIT.md).
 |---|---|
 | `/`, your home, this checkout, `~/.silkgate` | they hold credentials and config |
 | a read-write mount with a `.git` directory inside | its hooks would run on your host. `--allow-git-dir` overrides. |
-| a guest path that's relative or `/`, that touches `/silkgate`, `/root/lfsstore` or `/root/gitdir`, or that nests in another mount | it would shadow silkgate's files or another mount |
+| a guest path that's relative or `/`, that touches `/silkgate`, or that nests in another mount | it would shadow silkgate's files or another mount |
 
 - A read-only mount still exposes all of it, `.git/config` included. Remote URLs there can
   hold tokens.
