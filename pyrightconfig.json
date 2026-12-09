@@ -1,0 +1,3 @@
+{
+  "extraPaths": ["cli", "mitmaddon", "test"]
+}
