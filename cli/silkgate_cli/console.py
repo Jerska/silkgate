@@ -1,12 +1,13 @@
 """How silkgate speaks on the host: its own lines, marked so no guest can forge one."""
 import sys
+from typing import NoReturn
 
 
 _ERR_TAG = b"\x1e"          # RS: a stderr line, and the mark on silkgate's own voice (say)
 _OUT_TAG = b"\x1f"          # US: a stdout line
 
 
-def die(msg, code=1):
+def die(msg, code=1) -> NoReturn:
     say(msg)
     sys.exit(code)
 
